@@ -9,6 +9,10 @@ pub struct BenResult {
     /// benchmark, in MiB.
     #[serde(default)]
     pub memory_mb: f32,
+    /// Median CPU usage of the framework process group during the benchmark,
+    /// as a percentage of one CPU core (can exceed 100 on multi-core).
+    #[serde(default)]
+    pub cpu_percent: f32,
 }
 
 pub fn default_results() -> Vec<BenResult> {

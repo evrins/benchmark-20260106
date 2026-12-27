@@ -17,7 +17,7 @@
 
 ## run all benchmark and gen result chart image
     1. run `mise build-all` to build and install dependencies
-    2. run `cd tools && cargo run -r -- run-benchmarks` to generate results.png (QPS) and memory.png (median memory usage of each framework)
+    2. run `cd tools && cargo run -r -- run-benchmarks` to generate results.png (QPS), memory.png (median memory usage of each framework) and cpu.png (median CPU usage of each framework)
 
 ## Result
 

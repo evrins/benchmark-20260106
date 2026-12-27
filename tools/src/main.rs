@@ -31,6 +31,9 @@ enum Commands {
         /// Output file for the memory chart
         #[arg(long, default_value = "memory.png")]
         memory_output: String,
+        /// Output file for the CPU chart
+        #[arg(long, default_value = "cpu.png")]
+        cpu_output: String,
     },
 
     /// Create default benchmark results file
@@ -51,6 +54,9 @@ enum Commands {
         /// Output file for the memory chart (default: memory.png)
         #[arg(long, default_value = "memory.png")]
         memory_chart_output: String,
+        /// Output file for the CPU chart (default: cpu.png)
+        #[arg(long, default_value = "cpu.png")]
+        cpu_chart_output: String,
         /// Port to run benchmarks on (default: 8080)
         #[arg(long, default_value = "8080")]
         port: u16,
@@ -80,11 +86,14 @@ fn run(command: Commands) -> Result<(), String> {
             file,
             output,
             memory_output,
+            cpu_output,
         } => {
             create_chart(&file, &output)?;
             println!("Chart created successfully from {file} to {output}");
             create_memory_chart(&file, &memory_output)?;
             println!("Memory chart created successfully from {file} to {memory_output}");
+            create_cpu_chart(&file, &cpu_output)?;
+            println!("CPU chart created successfully from {file} to {cpu_output}");
         }
         Commands::CreateDefault { output } => {
             create_default_ben_result(&output)?;
@@ -94,8 +103,15 @@ fn run(command: Commands) -> Result<(), String> {
             output,
             chart_output,
             memory_chart_output,
+            cpu_chart_output,
             port,
-        } => run_all_benchmarks(&output, &chart_output, &memory_chart_output, port)?,
+        } => run_all_benchmarks(
+            &output,
+            &chart_output,
+            &memory_chart_output,
+            &cpu_chart_output,
+            port,
+        )?,
         Commands::RunBenchmark { framework, port } => run_single_benchmark(&framework, port)?,
     }
     Ok(())
@@ -107,6 +123,10 @@ fn create_chart<T: AsRef<Path>>(fp: T, output: T) -> Result<(), String> {
 
 fn create_memory_chart<T: AsRef<Path>>(fp: T, output: T) -> Result<(), String> {
     create_bar_chart(fp, output, "Memory (MB)", |it| it.memory_mb)
+}
+
+fn create_cpu_chart<T: AsRef<Path>>(fp: T, output: T) -> Result<(), String> {
+    create_bar_chart(fp, output, "CPU (%)", |it| it.cpu_percent)
 }
 
 fn create_bar_chart<T: AsRef<Path>>(
@@ -194,8 +214,8 @@ const WRK_DURATION_SECS: u64 = 30;
 const WRK_THREADS: u8 = 8;
 /// wrk connection count, matching the `mise run-benchmark` task.
 const WRK_CONNECTIONS: u16 = 200;
-/// Interval between resident-memory samples of the framework process group.
-const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// Interval between memory and CPU samples of the framework process group.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// Interval between readiness probes of the framework port.
 const READY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Bytes of framework output kept for error reporting.
@@ -205,6 +225,7 @@ fn run_all_benchmarks(
     output: &str,
     chart_output: &str,
     memory_chart_output: &str,
+    cpu_chart_output: &str,
     port: u16,
 ) -> Result<(), String> {
     let frameworks = [
@@ -230,7 +251,10 @@ fn run_all_benchmarks(
         println!("Running benchmark for {framework}...");
         match run_benchmark_for_framework(framework, port) {
             Ok(result) => {
-                println!("Completed benchmark for {framework}: {} QPS", result.qps);
+                println!(
+                    "Completed benchmark for {framework}: {} QPS, {:.1}% CPU",
+                    result.qps, result.cpu_percent
+                );
                 results.push(result);
             }
             Err(e) => {
@@ -254,6 +278,8 @@ fn run_all_benchmarks(
     println!("Chart generated at {chart_output}");
     create_memory_chart(output, memory_chart_output)?;
     println!("Memory chart generated at {memory_chart_output}");
+    create_cpu_chart(output, cpu_chart_output)?;
+    println!("CPU chart generated at {cpu_chart_output}");
 
     if failed.is_empty() {
         Ok(())
@@ -266,7 +292,10 @@ fn run_single_benchmark(framework: &str, port: u16) -> Result<(), String> {
     println!("Running benchmark for {framework}...");
 
     let result = run_benchmark_for_framework(framework, port)?;
-    println!("Benchmark result for {framework}: {} QPS", result.qps);
+    println!(
+        "Benchmark result for {framework}: {} QPS, {:.1}% CPU",
+        result.qps, result.cpu_percent
+    );
 
     let content = serde_json::to_string_pretty(&vec![result])
         .map_err(|e| format!("failed to serialize benchmark result: {e}"))?;
@@ -327,8 +356,8 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
         return Err(format!("{e}{}", logs.suffix()));
     }
 
-    // Sample memory from benchmark start until the stop signal, so the samples
-    // cover the loaded period only.
+    // Sample memory and CPU from benchmark start until the stop signal, so the
+    // samples cover the loaded period only.
     let (stop_tx, stop_rx) = channel::unbounded();
     let sampler = thread::spawn(move || sample_process_group(pgid, stop_rx));
 
@@ -346,16 +375,23 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     cleanup_port_processes(port, pgid);
 
     let mut result = benchmark_result?;
-    if samples.is_empty() {
+    if samples.memory_kb.is_empty() {
         eprintln!("Warning: no memory samples collected for {framework}");
     }
-    let median_kb = median(&mut samples);
+    if samples.cpu_percent.is_empty() {
+        eprintln!("Warning: no CPU samples collected for {framework}");
+    }
+    let median_kb = median(&mut samples.memory_kb);
     result.memory_mb = (((median_kb / 1024.0) * 10.0).round() / 10.0) as f32;
+    let median_cpu = median_f64(&mut samples.cpu_percent);
+    result.cpu_percent = ((median_cpu * 10.0).round() / 10.0) as f32;
     println!(
-        "{}: median memory {:.1} MiB ({} samples)",
+        "{}: median memory {:.1} MiB ({} samples), median CPU {:.1}% ({} samples)",
         framework,
         result.memory_mb,
-        samples.len()
+        samples.memory_kb.len(),
+        result.cpu_percent,
+        samples.cpu_percent.len()
     );
     Ok(result)
 }
@@ -463,16 +499,39 @@ fn terminate(child: &mut process::Child, pgid: u32) {
     let _ = child.wait();
 }
 
-/// Samples the total RSS of process group `pgid` until `stop` fires. The deadline
-/// is generous: the server must outlive the wrk run, not the other way around.
-fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> Vec<u64> {
+#[derive(Default)]
+struct ProcessGroupSamples {
+    memory_kb: Vec<u64>,
+    cpu_percent: Vec<f64>,
+}
+
+struct ProcessGroupStat {
+    rss_kb: u64,
+    pids: Vec<i32>,
+}
+
+/// Samples the total RSS and CPU usage of process group `pgid` until `stop`
+/// fires. The deadline is generous: the server must outlive the wrk run, not
+/// the other way around.
+fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> ProcessGroupSamples {
     let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
-    let mut samples = Vec::new();
+    let mut samples = ProcessGroupSamples::default();
+    let mut previous_cpu: Option<(Instant, f64)> = None;
     loop {
-        if let Some(kb) = process_group_rss_kb(pgid)
-            && kb > 0
-        {
-            samples.push(kb);
+        if let Some(stat) = process_group_stat(pgid) {
+            if stat.rss_kb > 0 {
+                samples.memory_kb.push(stat.rss_kb);
+            }
+            if let Some(cpu_secs) = process_group_cpu_time_secs(pgid, &stat.pids) {
+                let now = Instant::now();
+                if let Some((prev_at, prev_secs)) = previous_cpu
+                    && let Some(percent) =
+                        cpu_usage_percent(prev_secs, cpu_secs, now.duration_since(prev_at))
+                {
+                    samples.cpu_percent.push(percent);
+                }
+                previous_cpu = Some((now, cpu_secs));
+            }
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -481,7 +540,7 @@ fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> Vec<u64> {
             break;
         }
 
-        match stop.recv_timeout(MEMORY_SAMPLE_INTERVAL.min(remaining)) {
+        match stop.recv_timeout(SAMPLE_INTERVAL.min(remaining)) {
             Ok(()) | Err(channel::RecvTimeoutError::Disconnected) => break,
             Err(channel::RecvTimeoutError::Timeout) => {}
         }
@@ -489,19 +548,19 @@ fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> Vec<u64> {
     samples
 }
 
-/// Total resident set size in KiB of every process in process group `pgid`.
-fn process_group_rss_kb(pgid: u32) -> Option<u64> {
+/// RSS and PIDs of every process in process group `pgid`.
+fn process_group_stat(pgid: u32) -> Option<ProcessGroupStat> {
     #[cfg(unix)]
     {
         let output = Command::new("ps")
-            .args(["-axo", "pgid=,rss="])
+            .args(["-axo", "pgid=,rss=,pid="])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_process_group_rss_kb(&stdout, pgid)
+        parse_process_group_stat(&stdout, pgid)
     }
 
     #[cfg(not(unix))]
@@ -511,23 +570,114 @@ fn process_group_rss_kb(pgid: u32) -> Option<u64> {
     }
 }
 
-/// Sums `rss` (KiB) of `ps -axo pgid=,rss=` lines belonging to `pgid`.
-fn parse_process_group_rss_kb(ps_output: &str, pgid: u32) -> Option<u64> {
-    let mut total = 0u64;
+/// Sums `rss` (KiB) and collects PIDs from `ps -axo pgid=,rss=,pid=` lines
+/// belonging to `pgid`.
+fn parse_process_group_stat(ps_output: &str, pgid: u32) -> Option<ProcessGroupStat> {
+    let mut rss_kb = 0u64;
+    let mut pids = Vec::new();
     let mut found = false;
     for line in ps_output.lines() {
         let mut cols = line.split_whitespace();
-        let (Some(group), Some(rss)) = (cols.next(), cols.next()) else {
+        let (Some(group), Some(rss), Some(pid)) = (cols.next(), cols.next(), cols.next()) else {
             continue;
         };
-        if group.parse::<u32>().ok() == Some(pgid)
-            && let Ok(rss_kb) = rss.parse::<u64>()
-        {
-            total += rss_kb;
-            found = true;
+        if group.parse::<u32>().ok() != Some(pgid) {
+            continue;
         }
+        let (Ok(rss), Ok(pid)) = (rss.parse::<u64>(), pid.parse::<i32>()) else {
+            continue;
+        };
+        rss_kb += rss;
+        pids.push(pid);
+        found = true;
     }
-    found.then_some(total)
+    found.then_some(ProcessGroupStat { rss_kb, pids })
+}
+
+/// Total CPU time in seconds consumed by process group `pgid`.
+fn process_group_cpu_time_secs(pgid: u32, pids: &[i32]) -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pgid;
+        let mut total_secs = 0.0;
+        let mut found = false;
+        for &pid in pids {
+            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+            // SAFETY: `proc_pid_rusage` writes a `rusage_info_v4` into `info`
+            // when `RUSAGE_INFO_V4` is requested and returns 0 on success.
+            let status = unsafe {
+                libc::proc_pid_rusage(
+                    pid,
+                    libc::RUSAGE_INFO_V4,
+                    info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+                )
+            };
+            if status == 0 {
+                // SAFETY: a zero return means the call initialized `info`.
+                let info = unsafe { info.assume_init() };
+                total_secs += (info.ri_user_time + info.ri_system_time) as f64 / 1_000_000_000.0;
+                found = true;
+            }
+        }
+        found.then_some(total_secs)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks_per_sec <= 0 {
+            return None;
+        }
+        let mut total_ticks = 0u64;
+        let mut found = false;
+        for &pid in pids {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((pgrp, utime, stime)) = parse_proc_stat(&stat) else {
+                continue;
+            };
+            if pgrp == pgid {
+                total_ticks = total_ticks.saturating_add(utime).saturating_add(stime);
+                found = true;
+            }
+        }
+        found.then_some(total_ticks as f64 / ticks_per_sec as f64)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pgid, pids);
+        None
+    }
+}
+
+/// Extracts `(pgrp, utime, stime)` from a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Option<(u32, u64, u64)> {
+    // `comm` may contain spaces or parentheses, so parse from its last `)`.
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..].split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    // Fields 6..=13: session through cmajflt.
+    for _ in 0..8 {
+        fields.next()?;
+    }
+    let utime = fields.next()?.parse().ok()?;
+    let stime = fields.next()?.parse().ok()?;
+    Some((pgrp, utime, stime))
+}
+
+/// CPU usage percentage of one core implied by a CPU-time delta over `elapsed`.
+fn cpu_usage_percent(prev_cpu_secs: f64, curr_cpu_secs: f64, elapsed: Duration) -> Option<f64> {
+    let elapsed_secs = elapsed.as_secs_f64();
+    if elapsed_secs <= 0.0 || !prev_cpu_secs.is_finite() || !curr_cpu_secs.is_finite() {
+        return None;
+    }
+    let delta = curr_cpu_secs - prev_cpu_secs;
+    (delta >= 0.0).then_some(delta / elapsed_secs * 100.0)
 }
 
 /// Median of `samples`; returns `0.0` when there are no samples.
@@ -541,6 +691,20 @@ fn median(samples: &mut [u64]) -> f64 {
         (samples[mid - 1] + samples[mid]) as f64 / 2.0
     } else {
         samples[mid] as f64
+    }
+}
+
+/// Median of `samples`; returns `0.0` when there are no samples.
+fn median_f64(samples: &mut [f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(f64::total_cmp);
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 0 {
+        (samples[mid - 1] + samples[mid]) / 2.0
+    } else {
+        samples[mid]
     }
 }
 
@@ -569,6 +733,7 @@ fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
         framework: framework.to_string(),
         qps,
         memory_mb: 0.0,
+        cpu_percent: 0.0,
     })
 }
 
@@ -695,15 +860,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_process_group_rss_kb_sums_matching_group_only() {
-        let ps = "  1    ?\n 42  1000\n 42  2000\n 43  9999\n";
-        assert_eq!(parse_process_group_rss_kb(ps, 42), Some(3000));
-        assert_eq!(parse_process_group_rss_kb(ps, 44), None);
+    fn parse_process_group_stat_collects_matching_group_only() {
+        let ps = "  1    ?    ?\n 42  1000  101\n 42  2000  102\n 43  9999  103\n";
+        let stat = parse_process_group_stat(ps, 42).expect("matching group");
+        assert_eq!(stat.rss_kb, 3000);
+        assert_eq!(stat.pids, vec![101, 102]);
+        assert!(parse_process_group_stat(ps, 44).is_none());
     }
 
     #[cfg(unix)]
     #[test]
-    fn process_group_rss_kb_reads_live_process_group() {
+    fn process_group_stat_reads_live_process_group() {
         use std::os::unix::process::CommandExt;
 
         let mut child = Command::new("sleep")
@@ -714,13 +881,65 @@ mod tests {
         let pgid = child.id();
         // Give the kernel a moment to account the process.
         thread::sleep(Duration::from_millis(100));
-        let rss = process_group_rss_kb(pgid);
+        let stat = process_group_stat(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        let stat = stat.expect("live process group");
+        assert!(
+            stat.rss_kb > 0,
+            "expected positive RSS for process group {pgid}"
+        );
+        assert!(stat.pids.contains(&(child.id() as i32)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_cpu_time_secs_reads_live_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .process_group(0)
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .spawn()
+            .expect("spawn busy loop");
+        let pgid = child.id();
+        thread::sleep(Duration::from_millis(200));
+        let stat = process_group_stat(pgid);
+        let cpu = stat.and_then(|stat| process_group_cpu_time_secs(pgid, &stat.pids));
         let _ = child.kill();
         let _ = child.wait();
         assert!(
-            rss.unwrap_or(0) > 0,
-            "expected positive RSS for process group {pgid}"
+            cpu.unwrap_or(0.0) > 0.0,
+            "expected positive CPU time for process group {pgid}"
         );
+    }
+
+    #[test]
+    fn median_f64_handles_odd_and_even_sample_counts() {
+        assert_eq!(median_f64(&mut []), 0.0);
+        assert_eq!(median_f64(&mut [30.0, 10.0, 20.0]), 20.0);
+        assert_eq!(median_f64(&mut [40.0, 10.0, 30.0, 20.0]), 25.0);
+        assert_eq!(median_f64(&mut [12.5, 200.5]), 106.5);
+    }
+
+    #[test]
+    fn cpu_usage_percent_uses_cpu_time_delta_over_elapsed() {
+        let half_second = Duration::from_millis(500);
+        assert_eq!(cpu_usage_percent(1.0, 1.25, half_second), Some(50.0));
+        // Multiple cores can push a process group above one full core.
+        assert_eq!(cpu_usage_percent(1.0, 2.0, half_second), Some(200.0));
+        assert_eq!(cpu_usage_percent(1.0, 1.5, Duration::ZERO), None);
+        assert_eq!(cpu_usage_percent(2.0, 1.5, half_second), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_stat_reads_pgrp_and_cpu_ticks() {
+        let stat = "1234 (my server) S 1 42 42 0 -1 4194560 100 0 0 0 150 50 0 0 20 0 1 0 100 12345 678 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(parse_proc_stat(stat), Some((42, 150, 50)));
+        assert_eq!(parse_proc_stat("malformed"), None);
     }
 
     #[test]

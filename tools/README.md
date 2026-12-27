@@ -6,17 +6,18 @@ This is a Rust-based tool for automating benchmarks and generating charts for th
 
 - Automated benchmarking of all web frameworks
 - Memory usage monitoring: while each benchmark runs, the resident set size of the framework's whole process group is sampled every 500ms and the median is recorded in `memory_mb`
-- QPS and memory bar chart generation from benchmark results
+- CPU usage monitoring: the process group's CPU time is sampled every 500ms; the median usage, as a percentage of one CPU core (can exceed 100% on multi-core), is recorded in `cpu_percent`
+- QPS, memory and CPU bar chart generation from benchmark results
 - Support for running benchmarks on individual frameworks
 - JSON result export
 
 ## Commands
 
 ### `create-chart`
-Creates a QPS chart and a memory chart from existing benchmark results:
+Creates a QPS chart, a memory chart and a CPU chart from existing benchmark results:
 
 ```bash
-cargo run -- create-chart -f ben-results.json -o my-chart.png --memory-output my-memory-chart.png
+cargo run -- create-chart -f ben-results.json -o my-chart.png --memory-output my-memory-chart.png --cpu-output my-cpu-chart.png
 ```
 
 ### `create-default`
@@ -27,10 +28,10 @@ cargo run -- create-default -o ben-results.json
 ```
 
 ### `run-benchmarks`
-Automatically runs benchmarks for all frameworks and generates the QPS and memory charts:
+Automatically runs benchmarks for all frameworks and generates the QPS, memory and CPU charts:
 
 ```bash
-cargo run -- run-benchmarks -o results.json --chart-output chart.png --memory-chart-output memory.png --port 8080
+cargo run -- run-benchmarks -o results.json --chart-output chart.png --memory-chart-output memory.png --cpu-chart-output cpu.png --port 8080
 ```
 
 ### `run-benchmark`
