@@ -105,6 +105,14 @@ fn main() {
 }
 
 fn create_chart<T: AsRef<Path>>(fp: T, output: T) {
+    create_bar_chart(fp, output, "QPS", |it| it.qps);
+}
+
+fn create_memory_chart<T: AsRef<Path>>(fp: T, output: T) {
+    create_bar_chart(fp, output, "Memory (MB)", |it| it.memory_mb);
+}
+
+fn create_bar_chart<T: AsRef<Path>>(fp: T, output: T, legend: &str, value: fn(&BenResult) -> f32) {
     let content = read_to_string(fp).unwrap();
     let mut rs: Vec<BenResult> = serde_json::from_str(&content).unwrap();
 
@@ -454,11 +462,7 @@ fn cleanup_port_processes(port: u16) {
     {
         let lsof_cmd = format!("lsof -ti:{}", port);
 
-        if let Ok(output) = Command::new("sh")
-            .arg("-c")
-            .arg(&lsof_cmd)
-            .output()
-        {
+        if let Ok(output) = Command::new("sh").arg("-c").arg(&lsof_cmd).output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 if let Ok(pid) = line.trim().parse::<i32>() {
@@ -478,11 +482,7 @@ fn cleanup_port_processes(port: u16) {
         // On Windows, use netstat and taskkill
         let netstat_cmd = format!("netstat -ano | findstr :{}", port);
 
-        if let Ok(output) = Command::new("cmd")
-            .arg("/C")
-            .arg(&netstat_cmd)
-            .output()
-        {
+        if let Ok(output) = Command::new("cmd").arg("/C").arg(&netstat_cmd).output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
