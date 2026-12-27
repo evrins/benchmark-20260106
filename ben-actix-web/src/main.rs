@@ -25,11 +25,12 @@ async fn index() -> Result<HttpResponse> {
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    HttpServer::new(|| {
-        App::new()
-            .route("/", web::get().to(index))
-    })
-    .bind("127.0.0.1:8080")?
-    .run()
-    .await
+    // $PORT lets the benchmark tool pick the port; 8080 by default.
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    println!("Server running on http://127.0.0.1:{port}");
+
+    HttpServer::new(|| App::new().route("/", web::get().to(index)))
+        .bind(format!("127.0.0.1:{port}"))?
+        .run()
+        .await
 }

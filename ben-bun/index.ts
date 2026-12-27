@@ -4,7 +4,8 @@ const server = Bun.serve({
     "/":  Response.json({msg: "OK", code: 0, data: {}}),
   },
 
-  port: 8080
+  // $PORT lets the benchmark tool pick the port; 8080 by default.
+  port: Number(process.env.PORT ?? 8080)
 });
 
 console.log(`Server running at ${server.url}`);

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"os"
 
 	"github.com/labstack/echo/v5"
 )
@@ -18,8 +19,14 @@ func main() {
 		})
 	})
 
+	// Listen on $PORT so the benchmark tool can pick the port; 8080 default.
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
 	// Start the server
-	if err := e.Start(":8080"); err != nil {
+	if err := e.Start(":" + port); err != nil {
 		e.Logger.Error("failed to start server", "error", err)
 	}
 }

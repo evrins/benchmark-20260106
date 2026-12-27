@@ -1,5 +1,6 @@
 const express = require('express');
-const PORT = 8080;
+// $PORT lets the benchmark tool pick the port; 8080 by default.
+const PORT = Number(process.env.PORT) || 8080;
   // This code runs in all worker processes
 const app = express();
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"os"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -18,6 +19,10 @@ func main() {
 		})
 	})
 
-	// Start the server on port 8080
-	log.Fatal(app.Listen(":8080"))
+	// Listen on $PORT so the benchmark tool can pick the port; 8080 default.
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	log.Fatal(app.Listen(":" + port))
 }

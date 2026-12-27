@@ -7,7 +7,8 @@ fastify.get('/', function handler (request, reply) {
 })
 
 // Run the server!
-fastify.listen({ port: 8080 }, (err) => {
+// $PORT lets the benchmark tool pick the port; 8080 by default.
+fastify.listen({ port: Number(process.env.PORT) || 8080 }, (err) => {
   if (err) {
     fastify.log.error(err)
     process.exit(1)

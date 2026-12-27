@@ -3,8 +3,9 @@ use charts_rs::{BarChart, Color, THEME_ANT, svg_to_png};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::fs;
-use std::fs::read_to_string;
+use std::io::Read;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 mod entity;
 
@@ -67,54 +68,58 @@ enum Commands {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    if let Err(e) = run(Cli::parse().command) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
 
-    match &cli.command {
+fn run(command: Commands) -> Result<(), String> {
+    match command {
         Commands::CreateChart {
             file,
             output,
             memory_output,
         } => {
-            create_chart(file, output);
-            println!("Chart created successfully from {} to {}", file, output);
-            create_memory_chart(file, memory_output);
-            println!(
-                "Memory chart created successfully from {} to {}",
-                file, memory_output
-            );
+            create_chart(&file, &output)?;
+            println!("Chart created successfully from {file} to {output}");
+            create_memory_chart(&file, &memory_output)?;
+            println!("Memory chart created successfully from {file} to {memory_output}");
         }
         Commands::CreateDefault { output } => {
-            create_default_ben_result(output);
-            println!(
-                "Default benchmark results created successfully at {}",
-                output
-            );
+            create_default_ben_result(&output)?;
+            println!("Default benchmark results created successfully at {output}");
         }
         Commands::RunBenchmarks {
             output,
             chart_output,
             memory_chart_output,
             port,
-        } => {
-            run_all_benchmarks(output, chart_output, memory_chart_output, *port);
-        }
-        Commands::RunBenchmark { framework, port } => {
-            run_single_benchmark(framework, *port);
-        }
+        } => run_all_benchmarks(&output, &chart_output, &memory_chart_output, port)?,
+        Commands::RunBenchmark { framework, port } => run_single_benchmark(&framework, port)?,
     }
+    Ok(())
 }
 
-fn create_chart<T: AsRef<Path>>(fp: T, output: T) {
-    create_bar_chart(fp, output, "QPS", |it| it.qps);
+fn create_chart<T: AsRef<Path>>(fp: T, output: T) -> Result<(), String> {
+    create_bar_chart(fp, output, "QPS", |it| it.qps)
 }
 
-fn create_memory_chart<T: AsRef<Path>>(fp: T, output: T) {
-    create_bar_chart(fp, output, "Memory (MB)", |it| it.memory_mb);
+fn create_memory_chart<T: AsRef<Path>>(fp: T, output: T) -> Result<(), String> {
+    create_bar_chart(fp, output, "Memory (MB)", |it| it.memory_mb)
 }
 
-fn create_bar_chart<T: AsRef<Path>>(fp: T, output: T, legend: &str, value: fn(&BenResult) -> f32) {
-    let content = read_to_string(fp).unwrap();
-    let mut rs: Vec<BenResult> = serde_json::from_str(&content).unwrap();
+fn create_bar_chart<T: AsRef<Path>>(
+    fp: T,
+    output: T,
+    legend: &str,
+    value: fn(&BenResult) -> f32,
+) -> Result<(), String> {
+    let path = fp.as_ref();
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut rs: Vec<BenResult> = serde_json::from_str(&content)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
 
     rs.sort_by(|a, b| a.lang.cmp(&b.lang).then(a.framework.cmp(&b.framework)));
 
@@ -143,43 +148,66 @@ fn create_bar_chart<T: AsRef<Path>>(fp: T, output: T, legend: &str, value: fn(&B
     bar_chart.series_list[0].colors = Some(colors);
     bar_chart.series_list[0].label_show = true;
 
-    let png = svg_to_png(&bar_chart.svg().unwrap()).unwrap();
+    let svg = bar_chart
+        .svg()
+        .map_err(|e| format!("failed to render {legend} chart: {e}"))?;
+    let png =
+        svg_to_png(&svg).map_err(|e| format!("failed to encode {legend} chart as PNG: {e}"))?;
 
-    fs::write(output, png).unwrap();
+    let out = output.as_ref();
+    fs::write(out, png).map_err(|e| format!("failed to write {}: {e}", out.display()))
 }
 
-fn create_default_ben_result(output: &str) {
+fn create_default_ben_result(output: &str) -> Result<(), String> {
     let default_ben_result = default_results();
-    let content = serde_json::to_string_pretty(&default_ben_result).unwrap();
-    fs::write(output, content).unwrap();
+    let content = serde_json::to_string_pretty(&default_ben_result)
+        .map_err(|e| format!("failed to serialize default results: {e}"))?;
+    fs::write(output, content).map_err(|e| format!("failed to write {output}: {e}"))
 }
 
 fn color_by_lang(lang: &str, lang_map: &HashMap<String, usize>) -> Option<Color> {
     let i = lang_map.get(lang)?;
 
-    let c = colorous::COOL.eval_rational(*i, lang_map.len());
+    // Spread the palette over 0.0..=1.0 so the last language reaches the end.
+    let denominator = lang_map.len().saturating_sub(1).max(1);
+    let c = colorous::COOL.eval_rational(*i, denominator);
 
     Some(c.as_tuple().into())
 }
 
 use crossbeam_channel as channel;
 use regex::Regex;
+use std::net::{SocketAddr, TcpStream};
 use std::process;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Time to let a framework warm up after its process starts, before benchmarking.
+/// Window from process start until the benchmark begins: includes waiting for the
+/// port to listen, then idle time so every framework gets the same warmup.
 const FRAMEWORK_WARMUP: Duration = Duration::from_secs(60);
-/// Time to let the machine settle after a benchmark finishes, before the next one.
+/// Time to let the machine settle between two benchmarks.
 const POST_BENCHMARK_COOLDOWN: Duration = Duration::from_secs(120);
 /// wrk load duration, matching the `mise run-benchmark` task.
 const WRK_DURATION_SECS: u64 = 30;
+/// wrk thread count, matching the `mise run-benchmark` task.
+const WRK_THREADS: u8 = 8;
+/// wrk connection count, matching the `mise run-benchmark` task.
+const WRK_CONNECTIONS: u16 = 200;
 /// Interval between resident-memory samples of the framework process group.
 const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// Interval between readiness probes of the framework port.
+const READY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// Bytes of framework output kept for error reporting.
+const LOG_TAIL_BYTES: usize = 8 * 1024;
 
-fn run_all_benchmarks(output: &str, chart_output: &str, memory_chart_output: &str, port: u16) {
-    let frameworks = vec![
+fn run_all_benchmarks(
+    output: &str,
+    chart_output: &str,
+    memory_chart_output: &str,
+    port: u16,
+) -> Result<(), String> {
+    let frameworks = [
         "gin",
         "echo",
         "fiber",
@@ -196,151 +224,130 @@ fn run_all_benchmarks(output: &str, chart_output: &str, memory_chart_output: &st
     ];
 
     let mut results = Vec::new();
+    let mut failed = Vec::new();
 
-    for framework in frameworks {
-        println!("Running benchmark for {}...", framework);
+    for (i, framework) in frameworks.iter().enumerate() {
+        println!("Running benchmark for {framework}...");
         match run_benchmark_for_framework(framework, port) {
             Ok(result) => {
-                println!("Completed benchmark for {}: {} QPS", framework, result.qps);
+                println!("Completed benchmark for {framework}: {} QPS", result.qps);
                 results.push(result);
             }
             Err(e) => {
-                eprintln!("Failed to benchmark {}: {}", framework, e);
+                eprintln!("Failed to benchmark {framework}: {e}");
+                failed.push(*framework);
             }
         }
+
+        // Let the machine settle between benchmarks, not after the last one.
+        if i + 1 < frameworks.len() {
+            thread::sleep(POST_BENCHMARK_COOLDOWN);
+        }
     }
 
-    // Save results to JSON file
-    let content = serde_json::to_string_pretty(&results).unwrap();
-    std::fs::write(output, content).unwrap();
-    println!("Benchmark results saved to {}", output);
+    let content = serde_json::to_string_pretty(&results)
+        .map_err(|e| format!("failed to serialize benchmark results: {e}"))?;
+    fs::write(output, content).map_err(|e| format!("failed to write {output}: {e}"))?;
+    println!("Benchmark results saved to {output}");
 
-    // Generate charts
-    create_chart(output, chart_output);
-    println!("Chart generated at {}", chart_output);
-    create_memory_chart(output, memory_chart_output);
-    println!("Memory chart generated at {}", memory_chart_output);
+    create_chart(output, chart_output)?;
+    println!("Chart generated at {chart_output}");
+    create_memory_chart(output, memory_chart_output)?;
+    println!("Memory chart generated at {memory_chart_output}");
+
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("benchmarks failed for: {}", failed.join(", ")))
+    }
 }
 
-fn run_single_benchmark(framework: &str, port: u16) {
-    println!("Running benchmark for {}...", framework);
+fn run_single_benchmark(framework: &str, port: u16) -> Result<(), String> {
+    println!("Running benchmark for {framework}...");
 
-    match run_benchmark_for_framework(framework, port) {
-        Ok(result) => {
-            println!("Benchmark result for {}: {} QPS", framework, result.qps);
+    let result = run_benchmark_for_framework(framework, port)?;
+    println!("Benchmark result for {framework}: {} QPS", result.qps);
 
-            // Save single result
-            let results = vec![result];
-            let content = serde_json::to_string_pretty(&results).unwrap();
-            std::fs::write("single-benchmark-result.json", content).unwrap();
-            println!("Single benchmark result saved to single-benchmark-result.json");
-        }
-        Err(e) => {
-            eprintln!("Failed to benchmark {}: {}", framework, e);
-        }
-    }
+    let content = serde_json::to_string_pretty(&vec![result])
+        .map_err(|e| format!("failed to serialize benchmark result: {e}"))?;
+    fs::write("single-benchmark-result.json", content)
+        .map_err(|e| format!("failed to write single-benchmark-result.json: {e}"))?;
+    println!("Single benchmark result saved to single-benchmark-result.json");
+    Ok(())
 }
 
 fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, String> {
-    // Start the server in a separate thread
-    let server_cmd = format!("mise run-{}", framework);
-    let (tx, rx) = channel::unbounded();
-    let (stop_tx, stop_rx) = channel::unbounded();
-    let server_tx = tx.clone();
+    // Refuse to run against a port someone else already serves, instead of
+    // benchmarking (or later killing) a foreign process.
+    ensure_port_free(port)?;
 
-    let server_thread = thread::spawn(move || -> Vec<u64> {
-        #[cfg(unix)]
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("mise run-{framework}"))
+        // Framework servers read their listen port from the environment: go, rust,
+        // node, bun and fastapi use `PORT`, Spring Boot `SERVER_PORT`, Quarkus
+        // `QUARKUS_HTTP_PORT`.
+        .env("PORT", port.to_string())
+        .env("SERVER_PORT", port.to_string())
+        .env("QUARKUS_HTTP_PORT", port.to_string())
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped());
+
+    #[cfg(unix)]
+    {
         use std::os::unix::process::CommandExt;
-
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(&server_cmd)
-            .stdout(process::Stdio::piped())
-            .stderr(process::Stdio::piped());
-
-        #[cfg(unix)]
         cmd.process_group(0); // Create new process group on Unix
+    }
 
-        let mut child = cmd.spawn().expect("Failed to start server");
-        let child_pid = child.id();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run `mise run-{framework}`: {e}"))?;
+    let pgid = child.id();
 
-        // Give the server time to start and warm up
-        thread::sleep(FRAMEWORK_WARMUP);
+    // Drain both output pipes: a full pipe would block the server mid-benchmark,
+    // and the tail explains startup failures.
+    let logs = LogTail::default();
+    let mut drains = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        drains.push(drain_into(pipe, logs.clone()));
+    }
+    if let Some(pipe) = child.stderr.take() {
+        drains.push(drain_into(pipe, logs.clone()));
+    }
 
-        // Send signal that server is ready
-        server_tx.send(true).unwrap();
-
-        // Sample the server's memory from now (benchmark start) until the stop
-        // signal arrives, so the samples cover the loaded period only.
-        // Must outlast the wrk run, otherwise the server is killed mid-benchmark.
-        let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
-        let mut samples = Vec::new();
-        loop {
-            if let Some(kb) = process_group_rss_kb(child_pid)
-                && kb > 0
-            {
-                samples.push(kb);
-            }
-
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                println!("Failed to stop server: timed out waiting for stop signal");
-                break;
-            }
-
-            match stop_rx.recv_timeout(MEMORY_SAMPLE_INTERVAL.min(remaining)) {
-                Ok(_) | Err(channel::RecvTimeoutError::Disconnected) => break,
-                Err(channel::RecvTimeoutError::Timeout) => {}
-            }
+    // Wait for the port, fail fast when the server dies, then idle out the rest
+    // of the warmup window so the benchmark starts at the same age every time.
+    let deadline = Instant::now() + FRAMEWORK_WARMUP;
+    if let Err(e) = wait_until_ready(port, &mut child, deadline) {
+        terminate(&mut child, pgid);
+        // Join the drains so the captured tail is complete before reporting it.
+        for drain in drains {
+            let _ = drain.join();
         }
+        return Err(format!("{e}{}", logs.suffix()));
+    }
 
-        println!("Stopping server process for PID: {}", child_pid);
+    // Sample memory from benchmark start until the stop signal, so the samples
+    // cover the loaded period only.
+    let (stop_tx, stop_rx) = channel::unbounded();
+    let sampler = thread::spawn(move || sample_process_group(pgid, stop_rx));
 
-        #[cfg(unix)]
-        {
-            // Kill the entire process group to ensure all child processes are terminated
-            unsafe {
-                libc::killpg(child_pid as i32, libc::SIGTERM);
-                thread::sleep(Duration::from_millis(500));
-                libc::killpg(child_pid as i32, libc::SIGKILL);
-            }
-        }
-
-        // Also kill the direct child process
-        if let Err(e) = child.kill() {
-            eprintln!("Failed to kill direct child process: {}", e);
-        } else {
-            println!("Successfully sent kill signal to direct process");
-        }
-
-        let _ = child.wait();
-        samples
-    });
-
-    // Wait for server warmup (performed in the server thread)
-    rx.recv().unwrap();
-
-    // Run the benchmark
     let benchmark_result = run_wrk_benchmark(framework, port);
 
-    // Send stop signal to terminate the server
     let _ = stop_tx.send(());
+    terminate(&mut child, pgid);
+    // Successful run: the drains end on their own once the pipes close. Do not
+    // join here, a process that escaped the group could hold a pipe open and
+    // stall the whole benchmark sequence.
+    drop(drains);
+    let mut samples = sampler.join().unwrap_or_default();
 
-    // Wait a bit for server to stop gracefully
-    thread::sleep(Duration::from_secs(1));
-
-    // Ensure the thread finishes and collect the memory samples
-    let mut samples = server_thread.join().unwrap_or_default();
-
-    // Additional cleanup: kill any remaining processes on the port
-    cleanup_port_processes(port);
-
-    // Let the machine settle before the next benchmark
-    thread::sleep(POST_BENCHMARK_COOLDOWN);
+    // No process of this benchmark may outlive it.
+    cleanup_port_processes(port, pgid);
 
     let mut result = benchmark_result?;
     if samples.is_empty() {
-        eprintln!("Warning: no memory samples collected for {}", framework);
+        eprintln!("Warning: no memory samples collected for {framework}");
     }
     let median_kb = median(&mut samples);
     result.memory_mb = (((median_kb / 1024.0) * 10.0).round() / 10.0) as f32;
@@ -351,6 +358,135 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
         samples.len()
     );
     Ok(result)
+}
+
+/// Keeps the last [`LOG_TAIL_BYTES`] of a server output stream, shared with its
+/// drain thread.
+#[derive(Clone, Default)]
+struct LogTail(Arc<Mutex<Vec<u8>>>);
+
+impl LogTail {
+    fn push(&self, chunk: &[u8]) {
+        let mut buf = self.0.lock().unwrap();
+        buf.extend_from_slice(chunk);
+        // Trim in blocks to keep the per-chunk cost low on chatty servers.
+        if buf.len() > 2 * LOG_TAIL_BYTES {
+            let keep_from = buf.len() - LOG_TAIL_BYTES;
+            buf.drain(..keep_from);
+        }
+    }
+
+    /// Output suffix for an error message, empty when nothing was written.
+    fn suffix(&self) -> String {
+        let buf = self.0.lock().unwrap();
+        if buf.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n--- server output (tail) ---\n{}",
+            String::from_utf8_lossy(&buf)
+        )
+    }
+}
+
+/// Drains `pipe` into `tail` on a background thread so the write side never blocks.
+fn drain_into(mut pipe: impl Read + Send + 'static, tail: LogTail) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => tail.push(&buf[..n]),
+            }
+        }
+    })
+}
+
+fn ensure_port_free(port: u16) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+        Ok(_) => Err(format!(
+            "port {port} is already in use; stop the process listening on it first"
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Waits until the framework accepts TCP connections on `port`, then idles until
+/// `deadline`. Fails fast when the server exits or never starts listening.
+fn wait_until_ready(
+    port: u16,
+    child: &mut process::Child,
+    deadline: Instant,
+) -> Result<(), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "server exited with {status} before listening on port {port}"
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("failed to poll server process: {e}")),
+        }
+
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "server did not listen on port {port} within {}s",
+                FRAMEWORK_WARMUP.as_secs()
+            ));
+        }
+        thread::sleep(READY_RETRY_INTERVAL);
+    }
+
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    Ok(())
+}
+
+/// Terminates the server process group `pgid` and the direct child.
+fn terminate(child: &mut process::Child, pgid: u32) {
+    println!("Stopping server process for PID: {pgid}");
+
+    #[cfg(unix)]
+    unsafe {
+        // Kill the whole group so no framework worker survives the benchmark.
+        libc::killpg(pgid as i32, libc::SIGTERM);
+        thread::sleep(Duration::from_millis(500));
+        libc::killpg(pgid as i32, libc::SIGKILL);
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Samples the total RSS of process group `pgid` until `stop` fires. The deadline
+/// is generous: the server must outlive the wrk run, not the other way around.
+fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> Vec<u64> {
+    let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
+    let mut samples = Vec::new();
+    loop {
+        if let Some(kb) = process_group_rss_kb(pgid)
+            && kb > 0
+        {
+            samples.push(kb);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            println!("Failed to stop server: timed out waiting for stop signal");
+            break;
+        }
+
+        match stop.recv_timeout(MEMORY_SAMPLE_INTERVAL.min(remaining)) {
+            Ok(()) | Err(channel::RecvTimeoutError::Disconnected) => break,
+            Err(channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    samples
 }
 
 /// Total resident set size in KiB of every process in process group `pgid`.
@@ -409,14 +545,14 @@ fn median(samples: &mut [u64]) -> f64 {
 }
 
 fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
-    let url = format!("http://localhost:{}", port);
-    let wrk_cmd = format!("wrk -t2 -c40 -d{WRK_DURATION_SECS}s {}", url);
+    let url = format!("http://localhost:{port}");
+    let wrk_cmd = format!("wrk -t{WRK_THREADS} -c{WRK_CONNECTIONS} -d{WRK_DURATION_SECS}s {url}");
 
     let output = Command::new("sh")
         .arg("-c")
         .arg(&wrk_cmd)
         .output()
-        .map_err(|e| format!("Failed to execute wrk command: {}", e))?;
+        .map_err(|e| format!("Failed to execute wrk command: {e}"))?;
 
     if !output.status.success() {
         return Err(format!(
@@ -425,80 +561,126 @@ fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
         ));
     }
 
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|e| format!("Failed to parse wrk output: {}", e))?;
-
-    // Parse QPS from wrk output
-    // Example wrk output: "Requests/sec:  123456.78"
-    let re = Regex::new(r"Requests/sec:\s*([\d.]+)").unwrap();
-    let qps = if let Some(captures) = re.captures(&stdout) {
-        captures[1].parse::<f32>().unwrap_or(0.0)
-    } else {
-        return Err("Failed to parse QPS from wrk output".to_string());
-    };
-
-    // Determine language based on framework
-    let lang = match framework {
-        "gin" | "echo" | "fiber" | "std" => "go".to_string(),
-        "actix-web" | "axum" => "rust".to_string(),
-        "spring-boot" | "quarkus" => "java".to_string(),
-        "express" | "fastify" => "nodejs".to_string(),
-        "fastapi" => "python".to_string(),
-        "bun" => "bun".to_string(),
-        _ => "unknown".to_string(),
-    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let qps = parse_wrk_output(&stdout)?;
 
     Ok(BenResult {
-        lang,
+        lang: lang_for_framework(framework).to_string(),
         framework: framework.to_string(),
         qps,
         memory_mb: 0.0,
     })
 }
 
-fn cleanup_port_processes(port: u16) {
-    // Find and kill any processes still using the port
-    #[cfg(unix)]
-    {
-        let lsof_cmd = format!("lsof -ti:{}", port);
+/// Parses `wrk` output into QPS and rejects runs where wrk recorded request
+/// errors: a QPS number next to failed requests misrepresents the framework.
+fn parse_wrk_output(stdout: &str) -> Result<f32, String> {
+    // Example: "Requests/sec:  123456.78"
+    let qps_re = Regex::new(r"Requests/sec:\s*([\d.]+)").unwrap();
+    let qps = qps_re
+        .captures(stdout)
+        .and_then(|c| c[1].parse::<f32>().ok())
+        .ok_or("Failed to parse QPS from wrk output")?;
 
-        if let Ok(output) = Command::new("sh").arg("-c").arg(&lsof_cmd).output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Ok(pid) = line.trim().parse::<i32>() {
-                    println!("Killing remaining process on port {}: PID {}", port, pid);
-                    unsafe {
-                        libc::kill(pid, libc::SIGTERM);
-                        thread::sleep(Duration::from_millis(100));
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
+    // Example: "Non-2xx or 3xx responses: 7" (printed only when non-zero).
+    let non_2xx_re = Regex::new(r"Non-2xx or 3xx responses:\s*(\d+)").unwrap();
+    if let Some(n) = non_2xx_re
+        .captures(stdout)
+        .and_then(|c| c[1].parse::<u64>().ok())
+        && n > 0
+    {
+        return Err(format!("wrk saw {n} non-2xx/3xx responses"));
+    }
+
+    // Example: "Socket errors: connect 0, read 0, write 0, timeout 0".
+    let socket_re = Regex::new(r"Socket errors:\s*(.+)").unwrap();
+    if let Some(c) = socket_re.captures(stdout) {
+        let detail = c[1].trim();
+        let errors: u64 = detail
+            .split(|ch: char| !ch.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u64>().unwrap_or(0))
+            .sum();
+        if errors > 0 {
+            return Err(format!("wrk recorded socket errors: {detail}"));
         }
     }
 
-    #[cfg(windows)]
-    {
-        // On Windows, use netstat and taskkill
-        let netstat_cmd = format!("netstat -ano | findstr :{}", port);
+    Ok(qps)
+}
 
-        if let Ok(output) = Command::new("cmd").arg("/C").arg(&netstat_cmd).output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if let Some(pid_str) = parts.last() {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        println!("Killing remaining process on port {}: PID {}", port, pid);
-                        let _ = Command::new("taskkill")
-                            .arg("/F")
-                            .arg("/PID")
-                            .arg(&pid.to_string())
-                            .output();
-                    }
+fn lang_for_framework(framework: &str) -> &'static str {
+    match framework {
+        "gin" | "echo" | "fiber" | "std" => "go",
+        "actix-web" | "axum" => "rust",
+        "spring-boot" | "spring-boot-virtualthreads" | "quarkus" => "java",
+        "express" | "fastify" => "nodejs",
+        "fastapi" => "python",
+        "bun" => "bun",
+        _ => "unknown",
+    }
+}
+
+/// Kills processes still bound to `port` that belong to this benchmark's process
+/// group `pgid`; a foreign service on the same port is reported, never killed.
+#[cfg(unix)]
+fn cleanup_port_processes(port: u16, pgid: u32) {
+    for pid in port_listener_pids(port) {
+        match process_group_of(pid) {
+            Some(group) if group == pgid => {
+                println!("Killing remaining benchmark process on port {port}: PID {pid}");
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                    thread::sleep(Duration::from_millis(100));
+                    libc::kill(pid, libc::SIGKILL);
                 }
             }
+            Some(group) => eprintln!(
+                "Warning: port {port} still held by PID {pid} (process group {group}), \
+                 not part of this benchmark; leaving it alone"
+            ),
+            // Process already gone between the lsof snapshot and this check.
+            None => {}
         }
     }
+}
+
+#[cfg(not(unix))]
+fn cleanup_port_processes(_port: u16, _pgid: u32) {}
+
+/// PIDs listening on `port` via `lsof -ti`; empty when lsof is unavailable.
+#[cfg(unix)]
+fn port_listener_pids(port: u16) -> Vec<i32> {
+    let port_arg = port.to_string();
+    match Command::new("lsof")
+        .args(["-ti", port_arg.as_str()])
+        .output()
+    {
+        Ok(output) => parse_listener_pids(&String::from_utf8_lossy(&output.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+fn parse_listener_pids(stdout: &str) -> Vec<i32> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().parse::<i32>().ok())
+        .collect()
+}
+
+/// Process group of `pid`, or `None` when the process is gone.
+#[cfg(unix)]
+fn process_group_of(pid: i32) -> Option<u32> {
+    let pid_arg = pid.to_string();
+    let output = Command::new("ps")
+        .args(["-o", "pgid=", "-p", pid_arg.as_str()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -539,5 +721,74 @@ mod tests {
             rss.unwrap_or(0) > 0,
             "expected positive RSS for process group {pgid}"
         );
+    }
+
+    #[test]
+    fn parse_wrk_output_extracts_qps() {
+        let stdout = "\
+Running 30s test @ http://localhost:8080/
+  8 threads and 200 connections
+  4491400 requests in 30.03s, 1.05GB read
+Requests/sec: 149605.12
+Transfer/sec:     35.85MB
+";
+        assert_eq!(parse_wrk_output(stdout).unwrap(), 149605.12);
+    }
+
+    #[test]
+    fn parse_wrk_output_rejects_failed_requests() {
+        let non_2xx = "  10 requests in 1.00s, 2.10KB read\n  Non-2xx or 3xx responses: 7\nRequests/sec: 10.00\n";
+        assert!(parse_wrk_output(non_2xx).is_err());
+
+        let socket_errors =
+            "  Socket errors: connect 3, read 0, write 0, timeout 0\nRequests/sec: 10.00\n";
+        assert!(parse_wrk_output(socket_errors).is_err());
+
+        let clean = "Requests/sec: 10.00\n  Socket errors: connect 0, read 0, write 0, timeout 0\n";
+        assert_eq!(parse_wrk_output(clean).unwrap(), 10.0);
+    }
+
+    #[test]
+    fn parse_wrk_output_requires_qps() {
+        assert!(parse_wrk_output("nothing to parse").is_err());
+    }
+
+    #[test]
+    fn lang_for_framework_covers_every_default_framework() {
+        assert_eq!(lang_for_framework("spring-boot-virtualthreads"), "java");
+        for result in default_results() {
+            assert_ne!(
+                lang_for_framework(&result.framework),
+                "unknown",
+                "framework {}",
+                result.framework
+            );
+        }
+    }
+
+    #[test]
+    fn log_tail_keeps_only_the_end() {
+        let tail = LogTail::default();
+        // 'z' does not occur in the error-message framing, so any survivor is
+        // dropped server output.
+        tail.push(&vec![b'z'; 2 * LOG_TAIL_BYTES]);
+        tail.push(&vec![b'b'; LOG_TAIL_BYTES]);
+        tail.push(b"END");
+
+        let out = tail.suffix();
+        assert!(out.ends_with("END"));
+        assert!(!out.contains('z'), "old output should be dropped");
+        assert!(
+            out.len() <= 2 * LOG_TAIL_BYTES + 64,
+            "suffix len {}",
+            out.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_listener_pids_skips_non_numeric_lines() {
+        assert_eq!(parse_listener_pids("123\n456\ncmd\n"), vec![123, 456]);
+        assert!(parse_listener_pids("").is_empty());
     }
 }
