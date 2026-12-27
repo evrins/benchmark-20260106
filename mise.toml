@@ -1,139 +1,83 @@
-[tasks.build-gin]
-run = '''
-cd ben-gin && go build -o ben-gin
-'''
+[tasks.build-all]
+run = "docker compose -f compose.bench.yaml build"
 
-[tasks.run-gin]
-run = '''
-./ben-gin/ben-gin
-'''
+[tasks.build-gin]
+run = "docker compose -f compose.bench.yaml build gin"
 
 [tasks.build-echo]
-run = '''
-cd ben-echo && go build -o ben-echo
-'''
-
-[tasks.run-echo]
-run = '''
-./ben-echo/ben-echo
-'''
+run = "docker compose -f compose.bench.yaml build echo"
 
 [tasks.build-fiber]
-run = '''
-cd ben-fiber && go build -o ben-fiber
-'''
-
-[tasks.run-fiber]
-run = '''
-./ben-fiber/ben-fiber
-'''
+run = "docker compose -f compose.bench.yaml build fiber"
 
 [tasks.build-std]
-run = '''
-cd ben-std && go build -o ben-std
-'''
-
-[tasks.run-std]
-run = '''
-./ben-std/ben-std
-'''
-
-[tasks.build-quarkus]
-run = '''
-cd ben-quarkus && ./mvnw clean package -DskipTests -Dquarkus.package.jar.type=uber-jar
-'''
-
-[tasks.run-quarkus]
-run = '''
-java -jar ben-quarkus/target/ben-quarkus-1.0.0-SNAPSHOT-runner.jar
-'''
-
-[tasks.build-spring-boot]
-run = '''
-cd ben-spring-boot && ./gradlew clean bootJar
-'''
-
-[tasks.run-spring-boot]
-run = '''
-java -jar ben-spring-boot/build/libs/ben-spring-boot-0.0.1-SNAPSHOT.jar
-'''
-
-[tasks.run-spring-boot-virtualthreads]
-run = '''
-java -jar ben-spring-boot/build/libs/ben-spring-boot-0.0.1-SNAPSHOT.jar --spring.threads.virtual.enabled=true
-'''
+run = "docker compose -f compose.bench.yaml build std"
 
 [tasks.build-actix-web]
-run = '''
-cd ben-actix-web && cargo build -r --target-dir=target
-'''
-
-[tasks.run-actix-web]
-run = '''
-./ben-actix-web/target/release/ben-actix-web
-'''
+run = "docker compose -f compose.bench.yaml build actix-web"
 
 [tasks.build-axum]
-run = '''
-cd ben-axum && cargo build -r --target-dir=target
-'''
+run = "docker compose -f compose.bench.yaml build axum"
 
-[tasks.run-axum]
-run = '''
-./ben-axum/target/release/ben-axum
-'''
+[tasks.build-spring-boot]
+run = "docker compose -f compose.bench.yaml build spring-boot"
 
-[tasks.build-all]
-depends = [
-    "build-gin",
-    "build-echo",
-    "build-fiber",
-    "build-std",
-    "build-quarkus",
-    "build-spring-boot",
-    "build-actix-web",
-    "build-axum",
-    "build-fastapi",
-    "build-express",
-    "build-fastify",
-]
+[tasks.build-spring-boot-virtualthreads]
+run = "docker compose -f compose.bench.yaml build spring-boot"
 
-[tasks.run-bun]
-run = '''
-cd ben-bun && bun run index.ts
-'''
-
-[tasks.build-fastapi]
-run = '''
-cd ben-fastapi && uv sync
-'''
-
-[tasks.run-fastapi]
-run = '''
-cd ben-fastapi && uv run main.py
-'''
+[tasks.build-quarkus]
+run = "docker compose -f compose.bench.yaml build quarkus"
 
 [tasks.build-express]
-run = '''
-cd ben-express && pnpm i --force
-'''
-
-[tasks.run-express]
-run = '''
-cd ben-express && pnpm run start
-'''
+run = "docker compose -f compose.bench.yaml build express"
 
 [tasks.build-fastify]
-run = '''
-cd ben-fastify && pnpm i --force
-'''
+run = "docker compose -f compose.bench.yaml build fastify"
+
+[tasks.build-fastapi]
+run = "docker compose -f compose.bench.yaml build fastapi"
+
+[tasks.build-bun]
+run = "docker compose -f compose.bench.yaml build bun"
+
+[tasks.run-gin]
+run = "docker compose -f compose.bench.yaml up gin"
+
+[tasks.run-echo]
+run = "docker compose -f compose.bench.yaml up echo"
+
+[tasks.run-fiber]
+run = "docker compose -f compose.bench.yaml up fiber"
+
+[tasks.run-std]
+run = "docker compose -f compose.bench.yaml up std"
+
+[tasks.run-actix-web]
+run = "docker compose -f compose.bench.yaml up actix-web"
+
+[tasks.run-axum]
+run = "docker compose -f compose.bench.yaml up axum"
+
+[tasks.run-spring-boot]
+run = "docker compose -f compose.bench.yaml up spring-boot"
+
+[tasks.run-spring-boot-virtualthreads]
+run = "docker compose -f compose.bench.yaml up spring-boot-virtualthreads"
+
+[tasks.run-quarkus]
+run = "docker compose -f compose.bench.yaml up quarkus"
+
+[tasks.run-express]
+run = "docker compose -f compose.bench.yaml up express"
 
 [tasks.run-fastify]
-run = '''
-cd ben-fastify && pnpm run start
-'''
+run = "docker compose -f compose.bench.yaml up fastify"
+
+[tasks.run-fastapi]
+run = "docker compose -f compose.bench.yaml up fastapi"
+
+[tasks.run-bun]
+run = "docker compose -f compose.bench.yaml up bun"
 
 [tasks.run-benchmark]
-run = '''
-wrk -t8 -c200 -d30s http://10.0.0.218:8080/
-'''
+run = 'docker compose -f compose.bench.yaml run --rm --no-deps wrk -t8 -c200 -d30s http://${FRAMEWORK:-gin}:8080/'

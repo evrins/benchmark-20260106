@@ -1,0 +1,81 @@
+# Containerized benchmark stack. Each framework is a service with its own CPU
+# set and memory cap; the load generator runs in its own container on the same
+# network. Override the defaults from the environment:
+#
+#   BENCH_SERVER_CPUSET  CPUs for the server container   (default 0-3)
+#   BENCH_WRK_CPUSET     CPUs for the wrk container      (default 4,5)
+#   BENCH_WORKERS        worker count inside the server  (default 4)
+#   BENCH_MEM_LIMIT      memory cap for the server       (default 2g)
+#   BENCH_PORT           host port for readiness probes  (default 8080)
+#
+# The defaults assume a 6-physical-core / 12-thread host (i7-8700): the server
+# gets four physical cores, wrk gets the other two, hyper-thread siblings idle.
+name: bench
+
+x-server: &server
+  restart: "no"
+  cpuset: "${BENCH_SERVER_CPUSET:-0-3}"
+  mem_limit: "${BENCH_MEM_LIMIT:-2g}"
+  memswap_limit: "${BENCH_MEM_LIMIT:-2g}"
+  ports:
+    - "127.0.0.1:${BENCH_PORT:-8080}:8080"
+  environment:
+    PORT: "8080"
+    SERVER_PORT: "8080"
+    QUARKUS_HTTP_PORT: "8080"
+    WORKERS: "${BENCH_WORKERS:-4}"
+    GOMAXPROCS: "${BENCH_WORKERS:-4}"
+
+services:
+  gin:
+    <<: *server
+    build: ./ben-gin
+  echo:
+    <<: *server
+    build: ./ben-echo
+  fiber:
+    <<: *server
+    build: ./ben-fiber
+  std:
+    <<: *server
+    build: ./ben-std
+  actix-web:
+    <<: *server
+    build: ./ben-actix-web
+  axum:
+    <<: *server
+    build: ./ben-axum
+  spring-boot:
+    <<: *server
+    image: bench-spring-boot
+    build: ./ben-spring-boot
+  # Same image as `spring-boot`: build it with `docker compose build spring-boot`
+  # (mise build-spring-boot-virtualthreads does that) and reuse it here.
+  spring-boot-virtualthreads:
+    <<: *server
+    image: bench-spring-boot
+    pull_policy: never
+    command: ["--spring.threads.virtual.enabled=true"]
+  quarkus:
+    <<: *server
+    build: ./ben-quarkus
+  express:
+    <<: *server
+    build: ./ben-express
+  fastify:
+    <<: *server
+    build: ./ben-fastify
+  fastapi:
+    <<: *server
+    build: ./ben-fastapi
+  bun:
+    <<: *server
+    build: ./ben-bun
+
+  wrk:
+    build: ./docker/wrk
+    image: bench-wrk
+    restart: "no"
+    cpuset: "${BENCH_WRK_CPUSET:-4,5}"
+    mem_limit: 512m
+    entrypoint: ["wrk"]

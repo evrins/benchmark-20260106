@@ -3,9 +3,7 @@ use charts_rs::{BarChart, Color, THEME_ANT, svg_to_png};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 mod entity;
 
@@ -57,7 +55,7 @@ enum Commands {
         /// Output file for the CPU chart (default: cpu.png)
         #[arg(long, default_value = "cpu.png")]
         cpu_chart_output: String,
-        /// Port to run benchmarks on (default: 8080)
+        /// Host port the server container is published on (default: 8080)
         #[arg(long, default_value = "8080")]
         port: u16,
     },
@@ -67,7 +65,7 @@ enum Commands {
         /// Framework to benchmark (e.g., gin, echo, actix-web, etc.)
         #[arg(short, long)]
         framework: String,
-        /// Port to run benchmark on (default: 8080)
+        /// Host port the server container is published on (default: 8080)
         #[arg(long, default_value = "8080")]
         port: u16,
     },
@@ -198,13 +196,19 @@ fn color_by_lang(lang: &str, lang_map: &HashMap<String, usize>) -> Option<Color>
 use crossbeam_channel as channel;
 use regex::Regex;
 use std::net::{SocketAddr, TcpStream};
-use std::process;
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Window from process start until the benchmark begins: includes waiting for the
-/// port to listen, then idle time so every framework gets the same warmup.
+/// Compose file defining the benchmark containers, at the repository root.
+const COMPOSE_FILE: &str = "compose.bench.yaml";
+/// Compose service that runs the load generator.
+const WRK_SERVICE: &str = "wrk";
+/// Port every framework listens on inside its container.
+const CONTAINER_PORT: u16 = 8080;
+/// Window from container start until the benchmark begins: includes waiting for
+/// the port to listen, then idle time so every framework gets the same warmup.
 const FRAMEWORK_WARMUP: Duration = Duration::from_secs(60);
 /// Time to let the machine settle between two benchmarks.
 const POST_BENCHMARK_COOLDOWN: Duration = Duration::from_secs(120);
@@ -214,12 +218,12 @@ const WRK_DURATION_SECS: u64 = 30;
 const WRK_THREADS: u8 = 8;
 /// wrk connection count, matching the `mise run-benchmark` task.
 const WRK_CONNECTIONS: u16 = 200;
-/// Interval between memory and CPU samples of the framework process group.
+/// Interval between memory and CPU samples of the benchmark container.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// Interval between readiness probes of the framework port.
 const READY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-/// Bytes of framework output kept for error reporting.
-const LOG_TAIL_BYTES: usize = 8 * 1024;
+/// Lines of container output kept for error reporting.
+const LOG_TAIL_LINES: &str = "50";
 
 fn run_all_benchmarks(
     output: &str,
@@ -306,73 +310,32 @@ fn run_single_benchmark(framework: &str, port: u16) -> Result<(), String> {
 }
 
 fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, String> {
-    // Refuse to run against a port someone else already serves, instead of
-    // benchmarking (or later killing) a foreign process.
+    // Refuse to publish on a port someone else already serves.
     ensure_port_free(port)?;
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c")
-        .arg(format!("mise run-{framework}"))
-        // Framework servers read their listen port from the environment: go, rust,
-        // node, bun and fastapi use `PORT`, Spring Boot `SERVER_PORT`, Quarkus
-        // `QUARKUS_HTTP_PORT`.
-        .env("PORT", port.to_string())
-        .env("SERVER_PORT", port.to_string())
-        .env("QUARKUS_HTTP_PORT", port.to_string())
-        .stdout(process::Stdio::piped())
-        .stderr(process::Stdio::piped());
+    let compose_file = find_compose_file()?;
+    let container_id = start_container(&compose_file, framework, port)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0); // Create new process group on Unix
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run `mise run-{framework}`: {e}"))?;
-    let pgid = child.id();
-
-    // Drain both output pipes: a full pipe would block the server mid-benchmark,
-    // and the tail explains startup failures.
-    let logs = LogTail::default();
-    let mut drains = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        drains.push(drain_into(pipe, logs.clone()));
-    }
-    if let Some(pipe) = child.stderr.take() {
-        drains.push(drain_into(pipe, logs.clone()));
-    }
-
-    // Wait for the port, fail fast when the server dies, then idle out the rest
-    // of the warmup window so the benchmark starts at the same age every time.
+    // Wait for the port, fail fast when the container dies, then idle out the
+    // rest of the warmup window so the benchmark starts at the same age every time.
     let deadline = Instant::now() + FRAMEWORK_WARMUP;
-    if let Err(e) = wait_until_ready(port, &mut child, deadline) {
-        terminate(&mut child, pgid);
-        // Join the drains so the captured tail is complete before reporting it.
-        for drain in drains {
-            let _ = drain.join();
-        }
-        return Err(format!("{e}{}", logs.suffix()));
+    if let Err(e) = wait_until_ready(port, &container_id, deadline) {
+        let logs = container_logs(&compose_file, framework, port);
+        stop_container(&compose_file, framework, port);
+        return Err(format!("{e}{logs}"));
     }
 
     // Sample memory and CPU from benchmark start until the stop signal, so the
     // samples cover the loaded period only.
     let (stop_tx, stop_rx) = channel::unbounded();
-    let sampler = thread::spawn(move || sample_process_group(pgid, stop_rx));
+    let sampler_id = container_id.clone();
+    let sampler = thread::spawn(move || sample_container(sampler_id, stop_rx));
 
-    let benchmark_result = run_wrk_benchmark(framework, port);
+    let benchmark_result = run_wrk_benchmark(&compose_file, framework, port);
 
     let _ = stop_tx.send(());
-    terminate(&mut child, pgid);
-    // Successful run: the drains end on their own once the pipes close. Do not
-    // join here, a process that escaped the group could hold a pipe open and
-    // stall the whole benchmark sequence.
-    drop(drains);
+    stop_container(&compose_file, framework, port);
     let mut samples = sampler.join().unwrap_or_default();
-
-    // No process of this benchmark may outlive it.
-    cleanup_port_processes(port, pgid);
 
     let mut result = benchmark_result?;
     if samples.memory_kb.is_empty() {
@@ -396,46 +359,85 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     Ok(result)
 }
 
-/// Keeps the last [`LOG_TAIL_BYTES`] of a server output stream, shared with its
-/// drain thread.
-#[derive(Clone, Default)]
-struct LogTail(Arc<Mutex<Vec<u8>>>);
-
-impl LogTail {
-    fn push(&self, chunk: &[u8]) {
-        let mut buf = self.0.lock().unwrap();
-        buf.extend_from_slice(chunk);
-        // Trim in blocks to keep the per-chunk cost low on chatty servers.
-        if buf.len() > 2 * LOG_TAIL_BYTES {
-            let keep_from = buf.len() - LOG_TAIL_BYTES;
-            buf.drain(..keep_from);
+/// Finds `compose.bench.yaml` in the current directory or any parent.
+fn find_compose_file() -> Result<PathBuf, String> {
+    let mut dir = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+    loop {
+        let candidate = dir.join(COMPOSE_FILE);
+        if candidate.is_file() {
+            return Ok(candidate);
         }
-    }
-
-    /// Output suffix for an error message, empty when nothing was written.
-    fn suffix(&self) -> String {
-        let buf = self.0.lock().unwrap();
-        if buf.is_empty() {
-            return String::new();
+        if !dir.pop() {
+            return Err(format!(
+                "could not find {COMPOSE_FILE} in the current directory or its parents"
+            ));
         }
-        format!(
-            "\n--- server output (tail) ---\n{}",
-            String::from_utf8_lossy(&buf)
-        )
     }
 }
 
-/// Drains `pipe` into `tail` on a background thread so the write side never blocks.
-fn drain_into(mut pipe: impl Read + Send + 'static, tail: LogTail) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => tail.push(&buf[..n]),
-            }
-        }
-    })
+/// `docker compose -f <file> ...` with the host port the tool publishes on.
+fn compose_command(compose_file: &Path, port: u16) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.arg("compose").arg("-f").arg(compose_file);
+    cmd.env("BENCH_PORT", port.to_string());
+    cmd
+}
+
+fn start_container(compose_file: &Path, framework: &str, port: u16) -> Result<String, String> {
+    let output = compose_command(compose_file, port)
+        .args(["up", "-d", "--build", framework])
+        .output()
+        .map_err(|e| format!("failed to run docker compose: {e}"))?;
+    if !output.status.success() {
+        let _ = compose_command(compose_file, port)
+            .args(["rm", "-sf", framework])
+            .output();
+        return Err(format!(
+            "docker compose up {framework} failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let ps = compose_command(compose_file, port)
+        .args(["ps", "-q", framework])
+        .output()
+        .map_err(|e| format!("failed to query the {framework} container: {e}"))?;
+    let container_id = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    if container_id.is_empty() {
+        let logs = container_logs(compose_file, framework, port);
+        let _ = compose_command(compose_file, port)
+            .args(["rm", "-sf", framework])
+            .output();
+        return Err(format!("no container started for {framework}{logs}"));
+    }
+    Ok(container_id)
+}
+
+fn stop_container(compose_file: &Path, framework: &str, port: u16) {
+    let _ = compose_command(compose_file, port)
+        .args(["rm", "-sf", framework])
+        .output();
+}
+
+/// Output tail of the container, for error messages.
+fn container_logs(compose_file: &Path, framework: &str, port: u16) -> String {
+    let Ok(output) = compose_command(compose_file, port)
+        .args(["logs", "--no-color", "--tail", LOG_TAIL_LINES, framework])
+        .output()
+    else {
+        return String::new();
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n--- container output (tail) ---\n{text}")
+    }
 }
 
 fn ensure_port_free(port: u16) -> Result<(), String> {
@@ -449,26 +451,19 @@ fn ensure_port_free(port: u16) -> Result<(), String> {
 }
 
 /// Waits until the framework accepts TCP connections on `port`, then idles until
-/// `deadline`. Fails fast when the server exits or never starts listening.
-fn wait_until_ready(
-    port: u16,
-    child: &mut process::Child,
-    deadline: Instant,
-) -> Result<(), String> {
+/// `deadline`. Fails fast when the container exits or never starts listening.
+fn wait_until_ready(port: u16, container_id: &str, deadline: Instant) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut last_liveness_check = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(format!(
-                    "server exited with {status} before listening on port {port}"
-                ));
-            }
-            Ok(None) => {}
-            Err(e) => return Err(format!("failed to poll server process: {e}")),
-        }
-
         if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
             break;
+        }
+        if last_liveness_check.elapsed() >= Duration::from_secs(1) {
+            last_liveness_check = Instant::now();
+            if container_running(container_id) == Some(false) {
+                return Err(format!("container exited before listening on port {port}"));
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -483,191 +478,180 @@ fn wait_until_ready(
     Ok(())
 }
 
-/// Terminates the server process group `pgid` and the direct child.
-fn terminate(child: &mut process::Child, pgid: u32) {
-    println!("Stopping server process for PID: {pgid}");
-
-    #[cfg(unix)]
-    unsafe {
-        // Kill the whole group so no framework worker survives the benchmark.
-        libc::killpg(pgid as i32, libc::SIGTERM);
-        thread::sleep(Duration::from_millis(500));
-        libc::killpg(pgid as i32, libc::SIGKILL);
+/// `Some(true)` while the container is running, `None` when it is gone.
+fn container_running(container_id: &str) -> Option<bool> {
+    let output = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", container_id])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
-struct ProcessGroupSamples {
+struct ContainerSamples {
     memory_kb: Vec<u64>,
     cpu_percent: Vec<f64>,
 }
 
-struct ProcessGroupStat {
-    rss_kb: u64,
-    pids: Vec<i32>,
-}
-
-/// Samples the total RSS and CPU usage of process group `pgid` until `stop`
-/// fires. The deadline is generous: the server must outlive the wrk run, not
-/// the other way around.
-fn sample_process_group(pgid: u32, stop: channel::Receiver<()>) -> ProcessGroupSamples {
+/// Samples the container's cgroup v2 files until `stop` fires.
+#[cfg(target_os = "linux")]
+fn sample_container(container_id: String, stop: channel::Receiver<()>) -> ContainerSamples {
     let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
-    let mut samples = ProcessGroupSamples::default();
+    let mut samples = ContainerSamples::default();
+    let Some(dir) = container_cgroup_dir(&container_id) else {
+        eprintln!("Warning: could not resolve cgroup for container {container_id}");
+        return samples;
+    };
     let mut previous_cpu: Option<(Instant, f64)> = None;
     loop {
-        if let Some(stat) = process_group_stat(pgid) {
-            if stat.rss_kb > 0 {
-                samples.memory_kb.push(stat.rss_kb);
+        if let Some((memory_bytes, cpu_secs)) = read_cgroup_usage(&dir) {
+            samples.memory_kb.push(memory_bytes / 1024);
+            let now = Instant::now();
+            if let Some((prev_at, prev_secs)) = previous_cpu
+                && let Some(percent) =
+                    cpu_usage_percent(prev_secs, cpu_secs, now.duration_since(prev_at))
+            {
+                samples.cpu_percent.push(percent);
             }
-            if let Some(cpu_secs) = process_group_cpu_time_secs(pgid, &stat.pids) {
-                let now = Instant::now();
-                if let Some((prev_at, prev_secs)) = previous_cpu
-                    && let Some(percent) =
-                        cpu_usage_percent(prev_secs, cpu_secs, now.duration_since(prev_at))
-                {
-                    samples.cpu_percent.push(percent);
-                }
-                previous_cpu = Some((now, cpu_secs));
-            }
+            previous_cpu = Some((now, cpu_secs));
         }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            println!("Failed to stop server: timed out waiting for stop signal");
+        if stop_sampling(&stop, deadline) {
             break;
-        }
-
-        match stop.recv_timeout(SAMPLE_INTERVAL.min(remaining)) {
-            Ok(()) | Err(channel::RecvTimeoutError::Disconnected) => break,
-            Err(channel::RecvTimeoutError::Timeout) => {}
         }
     }
     samples
 }
 
-/// RSS and PIDs of every process in process group `pgid`.
-fn process_group_stat(pgid: u32) -> Option<ProcessGroupStat> {
-    #[cfg(unix)]
-    {
-        let output = Command::new("ps")
-            .args(["-axo", "pgid=,rss=,pid="])
+/// Samples the container through `docker stats` on hosts without readable
+/// cgroup files (Docker Desktop).
+#[cfg(not(target_os = "linux"))]
+fn sample_container(container_id: String, stop: channel::Receiver<()>) -> ContainerSamples {
+    let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
+    let mut samples = ContainerSamples::default();
+    loop {
+        if let Ok(output) = Command::new("docker")
+            .args([
+                "stats",
+                "--no-stream",
+                "--no-trunc",
+                "--format",
+                "{{.CPUPerc}}|{{.MemUsage}}",
+                &container_id,
+            ])
             .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+            && output.status.success()
+            && let Some((cpu_percent, memory_kb)) =
+                parse_docker_stats_line(&String::from_utf8_lossy(&output.stdout))
+        {
+            samples.cpu_percent.push(cpu_percent);
+            samples.memory_kb.push(memory_kb);
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_process_group_stat(&stdout, pgid)
+        if stop_sampling(&stop, deadline) {
+            break;
+        }
     }
+    samples
+}
 
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-        None
+/// Waits one sample interval; returns true when sampling should end.
+fn stop_sampling(stop: &channel::Receiver<()>, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        println!("Failed to stop sampler: timed out waiting for stop signal");
+        return true;
+    }
+    match stop.recv_timeout(SAMPLE_INTERVAL.min(remaining)) {
+        Ok(()) | Err(channel::RecvTimeoutError::Disconnected) => true,
+        Err(channel::RecvTimeoutError::Timeout) => false,
     }
 }
 
-/// Sums `rss` (KiB) and collects PIDs from `ps -axo pgid=,rss=,pid=` lines
-/// belonging to `pgid`.
-fn parse_process_group_stat(ps_output: &str, pgid: u32) -> Option<ProcessGroupStat> {
-    let mut rss_kb = 0u64;
-    let mut pids = Vec::new();
-    let mut found = false;
-    for line in ps_output.lines() {
-        let mut cols = line.split_whitespace();
-        let (Some(group), Some(rss), Some(pid)) = (cols.next(), cols.next(), cols.next()) else {
-            continue;
-        };
-        if group.parse::<u32>().ok() != Some(pgid) {
-            continue;
-        }
-        let (Ok(rss), Ok(pid)) = (rss.parse::<u64>(), pid.parse::<i32>()) else {
-            continue;
-        };
-        rss_kb += rss;
-        pids.push(pid);
-        found = true;
-    }
-    found.then_some(ProcessGroupStat { rss_kb, pids })
-}
-
-/// Total CPU time in seconds consumed by process group `pgid`.
-fn process_group_cpu_time_secs(pgid: u32, pids: &[i32]) -> Option<f64> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = pgid;
-        let mut total_secs = 0.0;
-        let mut found = false;
-        for &pid in pids {
-            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
-            // SAFETY: `proc_pid_rusage` writes a `rusage_info_v4` into `info`
-            // when `RUSAGE_INFO_V4` is requested and returns 0 on success.
-            let status = unsafe {
-                libc::proc_pid_rusage(
-                    pid,
-                    libc::RUSAGE_INFO_V4,
-                    info.as_mut_ptr().cast::<libc::rusage_info_t>(),
-                )
-            };
-            if status == 0 {
-                // SAFETY: a zero return means the call initialized `info`.
-                let info = unsafe { info.assume_init() };
-                total_secs += (info.ri_user_time + info.ri_system_time) as f64 / 1_000_000_000.0;
-                found = true;
-            }
-        }
-        found.then_some(total_secs)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if ticks_per_sec <= 0 {
-            return None;
-        }
-        let mut total_ticks = 0u64;
-        let mut found = false;
-        for &pid in pids {
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some((pgrp, utime, stime)) = parse_proc_stat(&stat) else {
-                continue;
-            };
-            if pgrp == pgid {
-                total_ticks = total_ticks.saturating_add(utime).saturating_add(stime);
-                found = true;
-            }
-        }
-        found.then_some(total_ticks as f64 / ticks_per_sec as f64)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (pgid, pids);
-        None
-    }
-}
-
-/// Extracts `(pgrp, utime, stime)` from a `/proc/<pid>/stat` line.
+/// Cgroup v2 directory of the container, resolved through its init process.
 #[cfg(target_os = "linux")]
-fn parse_proc_stat(stat: &str) -> Option<(u32, u64, u64)> {
-    // `comm` may contain spaces or parentheses, so parse from its last `)`.
-    let close = stat.rfind(')')?;
-    let mut fields = stat[close + 1..].split_whitespace();
-    let _state = fields.next()?;
-    let _ppid = fields.next()?;
-    let pgrp = fields.next()?.parse().ok()?;
-    // Fields 6..=13: session through cmajflt.
-    for _ in 0..8 {
-        fields.next()?;
-    }
-    let utime = fields.next()?.parse().ok()?;
-    let stime = fields.next()?.parse().ok()?;
-    Some((pgrp, utime, stime))
+fn container_cgroup_dir(container_id: &str) -> Option<PathBuf> {
+    let output = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Pid}}", container_id])
+        .output()
+        .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let dir = Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
+    dir.is_dir().then_some(dir)
+}
+
+/// Memory working set and cumulative CPU seconds of a cgroup v2 directory.
+#[cfg(target_os = "linux")]
+fn read_cgroup_usage(dir: &Path) -> Option<(u64, f64)> {
+    let cpu_stat = fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    let usage_usec = parse_cgroup_usage_usec(&cpu_stat)?;
+    let memory_current: u64 = fs::read_to_string(dir.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let memory_stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    let inactive_file = parse_cgroup_inactive_file(&memory_stat).unwrap_or(0);
+    Some((
+        memory_current.saturating_sub(inactive_file),
+        usage_usec as f64 / 1_000_000.0,
+    ))
+}
+
+fn parse_cgroup_usage_usec(cpu_stat: &str) -> Option<u64> {
+    cgroup_stat_field(cpu_stat, "usage_usec")
+}
+
+fn parse_cgroup_inactive_file(memory_stat: &str) -> Option<u64> {
+    cgroup_stat_field(memory_stat, "inactive_file")
+}
+
+/// Reads `<field> <value>` from a cgroup v2 stat file.
+fn cgroup_stat_field(stat: &str, field: &str) -> Option<u64> {
+    stat.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next()? == field).then(|| parts.next()?.parse().ok())?
+    })
+}
+
+/// Parses one `docker stats --format '{{.CPUPerc}}|{{.MemUsage}}'` line, e.g.
+/// `12.34%|123.4MiB / 2GiB`, into (CPU percent of one core, memory KiB).
+#[allow(dead_code)]
+fn parse_docker_stats_line(line: &str) -> Option<(f64, u64)> {
+    let (cpu, memory) = line.trim().split_once('|')?;
+    let cpu_percent: f64 = cpu.trim().trim_end_matches('%').parse().ok()?;
+    let used = memory.trim().split('/').next()?.trim();
+    let memory_kb = parse_size_kb(used)?;
+    Some((cpu_percent, memory_kb))
+}
+
+/// Parses a human-readable size such as `123.4MiB` into KiB.
+#[allow(dead_code)]
+fn parse_size_kb(text: &str) -> Option<u64> {
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let factor = match unit.trim() {
+        "B" => 1.0 / 1024.0,
+        "KiB" => 1.0,
+        "MiB" => 1024.0,
+        "GiB" => 1024.0 * 1024.0,
+        "kB" => 1000.0 / 1024.0,
+        "MB" => 1_000_000.0 / 1024.0,
+        "GB" => 1_000_000_000.0 / 1024.0,
+        _ => return None,
+    };
+    Some((number * factor) as u64)
 }
 
 /// CPU usage percentage of one core implied by a CPU-time delta over `elapsed`.
@@ -708,19 +692,29 @@ fn median_f64(samples: &mut [f64]) -> f64 {
     }
 }
 
-fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
-    let url = format!("http://localhost:{port}");
-    let wrk_cmd = format!("wrk -t{WRK_THREADS} -c{WRK_CONNECTIONS} -d{WRK_DURATION_SECS}s {url}");
-
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(&wrk_cmd)
+fn run_wrk_benchmark(compose_file: &Path, framework: &str, port: u16) -> Result<BenResult, String> {
+    let url = format!("http://{framework}:{CONTAINER_PORT}/");
+    let threads = format!("-t{WRK_THREADS}");
+    let connections = format!("-c{WRK_CONNECTIONS}");
+    let duration = format!("-d{WRK_DURATION_SECS}s");
+    let output = compose_command(compose_file, port)
+        .args([
+            "run",
+            "--rm",
+            "--no-deps",
+            WRK_SERVICE,
+            &threads,
+            &connections,
+            &duration,
+            &url,
+        ])
         .output()
-        .map_err(|e| format!("Failed to execute wrk command: {e}"))?;
+        .map_err(|e| format!("failed to run the wrk container: {e}"))?;
 
     if !output.status.success() {
         return Err(format!(
-            "wrk benchmark failed: {}",
+            "wrk benchmark failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -786,68 +780,6 @@ fn lang_for_framework(framework: &str) -> &'static str {
     }
 }
 
-/// Kills processes still bound to `port` that belong to this benchmark's process
-/// group `pgid`; a foreign service on the same port is reported, never killed.
-#[cfg(unix)]
-fn cleanup_port_processes(port: u16, pgid: u32) {
-    for pid in port_listener_pids(port) {
-        match process_group_of(pid) {
-            Some(group) if group == pgid => {
-                println!("Killing remaining benchmark process on port {port}: PID {pid}");
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                    thread::sleep(Duration::from_millis(100));
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-            Some(group) => eprintln!(
-                "Warning: port {port} still held by PID {pid} (process group {group}), \
-                 not part of this benchmark; leaving it alone"
-            ),
-            // Process already gone between the lsof snapshot and this check.
-            None => {}
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn cleanup_port_processes(_port: u16, _pgid: u32) {}
-
-/// PIDs listening on `port` via `lsof -ti`; empty when lsof is unavailable.
-#[cfg(unix)]
-fn port_listener_pids(port: u16) -> Vec<i32> {
-    let port_arg = port.to_string();
-    match Command::new("lsof")
-        .args(["-ti", port_arg.as_str()])
-        .output()
-    {
-        Ok(output) => parse_listener_pids(&String::from_utf8_lossy(&output.stdout)),
-        Err(_) => Vec::new(),
-    }
-}
-
-#[cfg(unix)]
-fn parse_listener_pids(stdout: &str) -> Vec<i32> {
-    stdout
-        .lines()
-        .filter_map(|line| line.trim().parse::<i32>().ok())
-        .collect()
-}
-
-/// Process group of `pid`, or `None` when the process is gone.
-#[cfg(unix)]
-fn process_group_of(pid: i32) -> Option<u32> {
-    let pid_arg = pid.to_string();
-    let output = Command::new("ps")
-        .args(["-o", "pgid=", "-p", pid_arg.as_str()])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,63 +789,6 @@ mod tests {
         assert_eq!(median(&mut []), 0.0);
         assert_eq!(median(&mut [30, 10, 20]), 20.0);
         assert_eq!(median(&mut [40, 10, 30, 20]), 25.0);
-    }
-
-    #[test]
-    fn parse_process_group_stat_collects_matching_group_only() {
-        let ps = "  1    ?    ?\n 42  1000  101\n 42  2000  102\n 43  9999  103\n";
-        let stat = parse_process_group_stat(ps, 42).expect("matching group");
-        assert_eq!(stat.rss_kb, 3000);
-        assert_eq!(stat.pids, vec![101, 102]);
-        assert!(parse_process_group_stat(ps, 44).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn process_group_stat_reads_live_process_group() {
-        use std::os::unix::process::CommandExt;
-
-        let mut child = Command::new("sleep")
-            .arg("5")
-            .process_group(0)
-            .spawn()
-            .expect("spawn sleep");
-        let pgid = child.id();
-        // Give the kernel a moment to account the process.
-        thread::sleep(Duration::from_millis(100));
-        let stat = process_group_stat(pgid);
-        let _ = child.kill();
-        let _ = child.wait();
-        let stat = stat.expect("live process group");
-        assert!(
-            stat.rss_kb > 0,
-            "expected positive RSS for process group {pgid}"
-        );
-        assert!(stat.pids.contains(&(child.id() as i32)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn process_group_cpu_time_secs_reads_live_process_group() {
-        use std::os::unix::process::CommandExt;
-
-        let mut child = Command::new("sh")
-            .args(["-c", "while :; do :; done"])
-            .process_group(0)
-            .stdout(process::Stdio::null())
-            .stderr(process::Stdio::null())
-            .spawn()
-            .expect("spawn busy loop");
-        let pgid = child.id();
-        thread::sleep(Duration::from_millis(200));
-        let stat = process_group_stat(pgid);
-        let cpu = stat.and_then(|stat| process_group_cpu_time_secs(pgid, &stat.pids));
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(
-            cpu.unwrap_or(0.0) > 0.0,
-            "expected positive CPU time for process group {pgid}"
-        );
     }
 
     #[test]
@@ -934,12 +809,32 @@ mod tests {
         assert_eq!(cpu_usage_percent(2.0, 1.5, half_second), None);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn parse_proc_stat_reads_pgrp_and_cpu_ticks() {
-        let stat = "1234 (my server) S 1 42 42 0 -1 4194560 100 0 0 0 150 50 0 0 20 0 1 0 100 12345 678 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
-        assert_eq!(parse_proc_stat(stat), Some((42, 150, 50)));
-        assert_eq!(parse_proc_stat("malformed"), None);
+    fn cgroup_stat_field_reads_named_values() {
+        let cpu = "usage_usec 102624\nuser_usec 72692\nsystem_usec 29932\n";
+        assert_eq!(parse_cgroup_usage_usec(cpu), Some(102624));
+        assert_eq!(parse_cgroup_usage_usec("user_usec 1\n"), None);
+        let memory = "anon 1000\ninactive_file 4096\n";
+        assert_eq!(parse_cgroup_inactive_file(memory), Some(4096));
+        assert_eq!(parse_cgroup_inactive_file("anon 1000\n"), None);
+    }
+
+    #[test]
+    fn parse_docker_stats_line_reads_cpu_and_memory() {
+        assert_eq!(
+            parse_docker_stats_line("12.34%|123.4MiB / 2GiB\n"),
+            Some((12.34, 126361))
+        );
+        assert_eq!(parse_docker_stats_line("0.00%|0B / 2GiB"), Some((0.0, 0)));
+        assert_eq!(parse_docker_stats_line("garbage"), None);
+    }
+
+    #[test]
+    fn parse_size_kb_converts_units() {
+        assert_eq!(parse_size_kb("0B"), Some(0));
+        assert_eq!(parse_size_kb("512KiB"), Some(512));
+        assert_eq!(parse_size_kb("1.5GiB"), Some(1572864));
+        assert_eq!(parse_size_kb("42"), None);
     }
 
     #[test]
@@ -983,31 +878,5 @@ Transfer/sec:     35.85MB
                 result.framework
             );
         }
-    }
-
-    #[test]
-    fn log_tail_keeps_only_the_end() {
-        let tail = LogTail::default();
-        // 'z' does not occur in the error-message framing, so any survivor is
-        // dropped server output.
-        tail.push(&vec![b'z'; 2 * LOG_TAIL_BYTES]);
-        tail.push(&vec![b'b'; LOG_TAIL_BYTES]);
-        tail.push(b"END");
-
-        let out = tail.suffix();
-        assert!(out.ends_with("END"));
-        assert!(!out.contains('z'), "old output should be dropped");
-        assert!(
-            out.len() <= 2 * LOG_TAIL_BYTES + 64,
-            "suffix len {}",
-            out.len()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parse_listener_pids_skips_non_numeric_lines() {
-        assert_eq!(parse_listener_pids("123\n456\ncmd\n"), vec![123, 456]);
-        assert!(parse_listener_pids("").is_empty());
     }
 }

@@ -5,8 +5,9 @@ This is a Rust-based tool for automating benchmarks and generating charts for th
 ## Features
 
 - Automated benchmarking of all web frameworks
-- Memory usage monitoring: while each benchmark runs, the resident set size of the framework's whole process group is sampled every 500ms and the median is recorded in `memory_mb`
-- CPU usage monitoring: the process group's CPU time is sampled every 500ms; the median usage, as a percentage of one CPU core (can exceed 100% on multi-core), is recorded in `cpu_percent`
+- Runs every framework in a container from `compose.bench.yaml` with its own cpuset and memory cap; wrk runs in its own container on the same network
+- Memory usage monitoring: while each benchmark runs, the container's cgroup working set (memory.current - inactive_file) is sampled every 500ms and the median is recorded in `memory_mb`
+- CPU usage monitoring: the container's CPU time is sampled every 500ms; the median usage, as a percentage of one CPU core (can exceed 100% on multi-core), is recorded in `cpu_percent`
 - QPS, memory and CPU bar chart generation from benchmark results
 - Support for running benchmarks on individual frameworks
 - JSON result export
@@ -45,6 +46,5 @@ cargo run -- run-benchmark -f gin --port 8080
 
 This tool requires:
 - Rust (1.92.0 or higher)
-- The `mise` command runner
-- `wrk` for HTTP benchmarking
-- All the framework-specific dependencies mentioned in the main README
+- Docker with the compose plugin
+- The benchmark images built from the repository root: `docker compose -f compose.bench.yaml build`
