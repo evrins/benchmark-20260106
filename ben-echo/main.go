@@ -3,14 +3,14 @@ package main
 import (
 	"net/http"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 )
 
 func main() {
 	e := echo.New()
 
 	// Simple JSON endpoint
-	e.GET("/", func(c echo.Context) error {
+	e.GET("/", func(c *echo.Context) error {
 		return c.JSON(http.StatusOK, map[string]any{
 			"msg":  "OK",
 			"code": 0,
@@ -19,5 +19,7 @@ func main() {
 	})
 
 	// Start the server
-	e.Logger.Fatal(e.Start(":8080"))
+	if err := e.Start(":8080"); err != nil {
+		e.Logger.Error("failed to start server", "error", err)
+	}
 }
