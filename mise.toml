@@ -135,5 +135,5 @@ cd ben-fastify && pnpm run start
 
 [tasks.run-benchmark]
 run = '''
-wrk -t2 -c40 -d15s http://localhost:8080/
+wrk -t8 -c200 -d30s http://10.0.0.218:8080/
 '''

@@ -27,10 +27,10 @@ async fn index() -> Result<HttpResponse> {
 async fn main() -> std::io::Result<()> {
     // $PORT lets the benchmark tool pick the port; 8080 by default.
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    println!("Server running on http://127.0.0.1:{port}");
+    println!("Server running on http://0.0.0.0:{port}");
 
     HttpServer::new(|| App::new().route("/", web::get().to(index)))
-        .bind(format!("127.0.0.1:{port}"))?
+        .bind(format!("0.0.0.0:{port}"))?
         .run()
         .await
 }

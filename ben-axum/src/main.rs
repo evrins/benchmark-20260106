@@ -1,8 +1,4 @@
-use axum::{
-    response::Json,
-    routing::get,
-    Router,
-};
+use axum::{Router, response::Json, routing::get};
 use serde::Serialize;
 use std::net::SocketAddr;
 use tokio::{self, net::TcpListener};
@@ -15,21 +11,18 @@ struct Message {
 }
 
 #[derive(Serialize)]
-struct Object {
-
-}
+struct Object {}
 
 #[tokio::main]
 async fn main() {
-    let app = Router::new()
-        .route("/", get(root_handler));
+    let app = Router::new().route("/", get(root_handler));
 
     // $PORT lets the benchmark tool pick the port; 8080 by default.
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
     println!("Server running on http://{}", addr);
 
     let listener = TcpListener::bind(&addr).await.unwrap();
@@ -40,7 +33,7 @@ async fn main() {
 async fn root_handler() -> Json<Message> {
     Json(Message {
         code: 0,
-        msg : "OK".into(),
+        msg: "OK".into(),
         data: Object {},
     })
 }
