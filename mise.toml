@@ -40,7 +40,7 @@ run = '''
 
 [tasks.build-quarkus]
 run = '''
-cd ben-quarkus && ./mvnw clean package -DskipTests -Dquarkus.package.type=uber-jar
+cd ben-quarkus && ./mvnw clean package -DskipTests -Dquarkus.package.jar.type=uber-jar
 '''
 
 [tasks.run-quarkus]
