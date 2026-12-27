@@ -144,6 +144,13 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+/// Time to let a framework warm up after its process starts, before benchmarking.
+const FRAMEWORK_WARMUP: Duration = Duration::from_secs(60);
+/// Time to let the machine settle after a benchmark finishes, before the next one.
+const POST_BENCHMARK_COOLDOWN: Duration = Duration::from_secs(120);
+/// wrk load duration, matching the `mise run-benchmark` task.
+const WRK_DURATION_SECS: u64 = 30;
+
 fn run_all_benchmarks(output: &str, chart_output: &str, port: u16) {
     let frameworks = vec![
         "gin",
@@ -228,14 +235,15 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
         let mut child = cmd.spawn().expect("Failed to start server");
         let child_pid = child.id();
 
-        // Wait a bit for the server to start
-        thread::sleep(Duration::from_secs(2));
+        // Give the server time to start and warm up
+        thread::sleep(FRAMEWORK_WARMUP);
 
         // Send signal that server is ready
         server_tx.send(true).unwrap();
 
-        // Wait for stop signal or for process to finish
-        match stop_rx.recv_timeout(Duration::from_secs(20)) {
+        // Wait for stop signal or for process to finish.
+        // Must outlast the wrk run, otherwise the server is killed mid-benchmark.
+        match stop_rx.recv_timeout(Duration::from_secs(WRK_DURATION_SECS + 30)) {
             Ok(_) => {
                 // Stop signal received, kill the process group/tree
                 println!("Stopping server process for PID: {}", child_pid);
@@ -277,11 +285,8 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
         let _ = child.wait();
     });
 
-    // Wait for server to start
+    // Wait for server warmup (performed in the server thread)
     rx.recv().unwrap();
-
-    // Wait a bit more to ensure server is fully ready
-    thread::sleep(Duration::from_secs(1));
 
     // Run the benchmark
     let benchmark_result = run_wrk_benchmark(framework, port);
@@ -298,12 +303,15 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     // Additional cleanup: kill any remaining processes on the port
     cleanup_port_processes(port);
 
+    // Let the machine settle before the next benchmark
+    thread::sleep(POST_BENCHMARK_COOLDOWN);
+
     benchmark_result
 }
 
 fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
     let url = format!("http://localhost:{}", port);
-    let wrk_cmd = format!("wrk -t2 -c40 -d15s {}", url);
+    let wrk_cmd = format!("wrk -t2 -c40 -d{WRK_DURATION_SECS}s {}", url);
 
     let output = Command::new("sh")
         .arg("-c")
