@@ -24,8 +24,12 @@ enum Commands {
         /// Path to the JSON file containing benchmark results
         #[arg(short, long)]
         file: String,
+        /// Output file for the QPS chart
         #[arg(short, long, default_value = "results.png")]
         output: String,
+        /// Output file for the memory chart
+        #[arg(long, default_value = "memory.png")]
+        memory_output: String,
     },
 
     /// Create default benchmark results file
@@ -40,9 +44,12 @@ enum Commands {
         /// Output file for benchmark results (default: ben-results.json)
         #[arg(short, long, default_value = "ben-results.json")]
         output: String,
-        /// Output file for chart (default: results.png)
+        /// Output file for the QPS chart (default: results.png)
         #[arg(long, default_value = "results.png")]
         chart_output: String,
+        /// Output file for the memory chart (default: memory.png)
+        #[arg(long, default_value = "memory.png")]
+        memory_chart_output: String,
         /// Port to run benchmarks on (default: 8080)
         #[arg(long, default_value = "8080")]
         port: u16,
@@ -63,9 +70,18 @@ fn main() {
     let cli = Cli::parse();
 
     match &cli.command {
-        Commands::CreateChart { file, output } => {
+        Commands::CreateChart {
+            file,
+            output,
+            memory_output,
+        } => {
             create_chart(file, output);
             println!("Chart created successfully from {} to {}", file, output);
+            create_memory_chart(file, memory_output);
+            println!(
+                "Memory chart created successfully from {} to {}",
+                file, memory_output
+            );
         }
         Commands::CreateDefault { output } => {
             create_default_ben_result(output);
@@ -77,9 +93,10 @@ fn main() {
         Commands::RunBenchmarks {
             output,
             chart_output,
+            memory_chart_output,
             port,
         } => {
-            run_all_benchmarks(output, chart_output, *port);
+            run_all_benchmarks(output, chart_output, memory_chart_output, *port);
         }
         Commands::RunBenchmark { framework, port } => {
             run_single_benchmark(framework, *port);
@@ -94,7 +111,7 @@ fn create_chart<T: AsRef<Path>>(fp: T, output: T) {
     rs.sort_by(|a, b| a.lang.cmp(&b.lang).then(a.framework.cmp(&b.framework)));
 
     let mut bar_chart = BarChart::new_with_theme(
-        vec![("QPS", rs.iter().map(|it| it.qps).collect()).into()],
+        vec![(legend, rs.iter().map(value).collect()).into()],
         rs.iter().map(|it| it.framework.clone()).collect(),
         THEME_ANT,
     );
@@ -142,7 +159,7 @@ use regex::Regex;
 use std::process;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Time to let a framework warm up after its process starts, before benchmarking.
 const FRAMEWORK_WARMUP: Duration = Duration::from_secs(60);
@@ -150,8 +167,10 @@ const FRAMEWORK_WARMUP: Duration = Duration::from_secs(60);
 const POST_BENCHMARK_COOLDOWN: Duration = Duration::from_secs(120);
 /// wrk load duration, matching the `mise run-benchmark` task.
 const WRK_DURATION_SECS: u64 = 30;
+/// Interval between resident-memory samples of the framework process group.
+const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
-fn run_all_benchmarks(output: &str, chart_output: &str, port: u16) {
+fn run_all_benchmarks(output: &str, chart_output: &str, memory_chart_output: &str, port: u16) {
     let frameworks = vec![
         "gin",
         "echo",
@@ -188,9 +207,11 @@ fn run_all_benchmarks(output: &str, chart_output: &str, port: u16) {
     std::fs::write(output, content).unwrap();
     println!("Benchmark results saved to {}", output);
 
-    // Generate chart
+    // Generate charts
     create_chart(output, chart_output);
     println!("Chart generated at {}", chart_output);
+    create_memory_chart(output, memory_chart_output);
+    println!("Memory chart generated at {}", memory_chart_output);
 }
 
 fn run_single_benchmark(framework: &str, port: u16) {
@@ -219,7 +240,7 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     let (stop_tx, stop_rx) = channel::unbounded();
     let server_tx = tx.clone();
 
-    let server_thread = thread::spawn(move || {
+    let server_thread = thread::spawn(move || -> Vec<u64> {
         #[cfg(unix)]
         use std::os::unix::process::CommandExt;
 
@@ -241,48 +262,51 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
         // Send signal that server is ready
         server_tx.send(true).unwrap();
 
-        // Wait for stop signal or for process to finish.
+        // Sample the server's memory from now (benchmark start) until the stop
+        // signal arrives, so the samples cover the loaded period only.
         // Must outlast the wrk run, otherwise the server is killed mid-benchmark.
-        match stop_rx.recv_timeout(Duration::from_secs(WRK_DURATION_SECS + 30)) {
-            Ok(_) => {
-                // Stop signal received, kill the process group/tree
-                println!("Stopping server process for PID: {}", child_pid);
-
-                #[cfg(unix)]
-                {
-                    // Kill the entire process group to ensure all child processes are terminated
-                    unsafe {
-                        libc::killpg(child_pid as i32, libc::SIGTERM);
-                        thread::sleep(Duration::from_millis(500));
-                        libc::killpg(child_pid as i32, libc::SIGKILL);
-                    }
-                }
-
-                // Also kill the direct child process
-                if let Err(e) = child.kill() {
-                    eprintln!("Failed to kill direct child process: {}", e);
-                } else {
-                    println!("Successfully sent kill signal to direct process");
-                }
+        let deadline = Instant::now() + Duration::from_secs(WRK_DURATION_SECS + 30);
+        let mut samples = Vec::new();
+        loop {
+            if let Some(kb) = process_group_rss_kb(child_pid)
+                && kb > 0
+            {
+                samples.push(kb);
             }
-            Err(err) => {
-                println!("Failed to stop server: {}", err);
 
-                #[cfg(unix)]
-                {
-                    // Try to kill the process group anyway
-                    unsafe {
-                        libc::killpg(child_pid as i32, libc::SIGTERM);
-                        thread::sleep(Duration::from_millis(500));
-                        libc::killpg(child_pid as i32, libc::SIGKILL);
-                    }
-                }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                println!("Failed to stop server: timed out waiting for stop signal");
+                break;
+            }
 
-                let _ = child.kill();
+            match stop_rx.recv_timeout(MEMORY_SAMPLE_INTERVAL.min(remaining)) {
+                Ok(_) | Err(channel::RecvTimeoutError::Disconnected) => break,
+                Err(channel::RecvTimeoutError::Timeout) => {}
             }
         }
 
+        println!("Stopping server process for PID: {}", child_pid);
+
+        #[cfg(unix)]
+        {
+            // Kill the entire process group to ensure all child processes are terminated
+            unsafe {
+                libc::killpg(child_pid as i32, libc::SIGTERM);
+                thread::sleep(Duration::from_millis(500));
+                libc::killpg(child_pid as i32, libc::SIGKILL);
+            }
+        }
+
+        // Also kill the direct child process
+        if let Err(e) = child.kill() {
+            eprintln!("Failed to kill direct child process: {}", e);
+        } else {
+            println!("Successfully sent kill signal to direct process");
+        }
+
         let _ = child.wait();
+        samples
     });
 
     // Wait for server warmup (performed in the server thread)
@@ -297,8 +321,8 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     // Wait a bit for server to stop gracefully
     thread::sleep(Duration::from_secs(1));
 
-    // Ensure the thread finishes
-    let _ = server_thread.join();
+    // Ensure the thread finishes and collect the memory samples
+    let mut samples = server_thread.join().unwrap_or_default();
 
     // Additional cleanup: kill any remaining processes on the port
     cleanup_port_processes(port);
@@ -306,7 +330,74 @@ fn run_benchmark_for_framework(framework: &str, port: u16) -> Result<BenResult, 
     // Let the machine settle before the next benchmark
     thread::sleep(POST_BENCHMARK_COOLDOWN);
 
-    benchmark_result
+    let mut result = benchmark_result?;
+    if samples.is_empty() {
+        eprintln!("Warning: no memory samples collected for {}", framework);
+    }
+    let median_kb = median(&mut samples);
+    result.memory_mb = (((median_kb / 1024.0) * 10.0).round() / 10.0) as f32;
+    println!(
+        "{}: median memory {:.1} MiB ({} samples)",
+        framework,
+        result.memory_mb,
+        samples.len()
+    );
+    Ok(result)
+}
+
+/// Total resident set size in KiB of every process in process group `pgid`.
+fn process_group_rss_kb(pgid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let output = Command::new("ps")
+            .args(["-axo", "pgid=,rss="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_process_group_rss_kb(&stdout, pgid)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        None
+    }
+}
+
+/// Sums `rss` (KiB) of `ps -axo pgid=,rss=` lines belonging to `pgid`.
+fn parse_process_group_rss_kb(ps_output: &str, pgid: u32) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for line in ps_output.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(group), Some(rss)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        if group.parse::<u32>().ok() == Some(pgid)
+            && let Ok(rss_kb) = rss.parse::<u64>()
+        {
+            total += rss_kb;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+/// Median of `samples`; returns `0.0` when there are no samples.
+fn median(samples: &mut [u64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_unstable();
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 0 {
+        (samples[mid - 1] + samples[mid]) as f64 / 2.0
+    } else {
+        samples[mid] as f64
+    }
 }
 
 fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
@@ -353,6 +444,7 @@ fn run_wrk_benchmark(framework: &str, port: u16) -> Result<BenResult, String> {
         lang,
         framework: framework.to_string(),
         qps,
+        memory_mb: 0.0,
     })
 }
 
@@ -406,5 +498,46 @@ fn cleanup_port_processes(port: u16) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_handles_odd_and_even_sample_counts() {
+        assert_eq!(median(&mut []), 0.0);
+        assert_eq!(median(&mut [30, 10, 20]), 20.0);
+        assert_eq!(median(&mut [40, 10, 30, 20]), 25.0);
+    }
+
+    #[test]
+    fn parse_process_group_rss_kb_sums_matching_group_only() {
+        let ps = "  1    ?\n 42  1000\n 42  2000\n 43  9999\n";
+        assert_eq!(parse_process_group_rss_kb(ps, 42), Some(3000));
+        assert_eq!(parse_process_group_rss_kb(ps, 44), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_rss_kb_reads_live_process_group() {
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pgid = child.id();
+        // Give the kernel a moment to account the process.
+        thread::sleep(Duration::from_millis(100));
+        let rss = process_group_rss_kb(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            rss.unwrap_or(0) > 0,
+            "expected positive RSS for process group {pgid}"
+        );
     }
 }

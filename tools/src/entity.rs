@@ -5,6 +5,10 @@ pub struct BenResult {
     pub lang: String,
     pub framework: String,
     pub qps: f32,
+    /// Median resident set size of the framework process group during the
+    /// benchmark, in MiB.
+    #[serde(default)]
+    pub memory_mb: f32,
 }
 
 pub fn default_results() -> Vec<BenResult> {
