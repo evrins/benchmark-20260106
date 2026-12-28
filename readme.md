@@ -64,22 +64,46 @@ and CPU is the percent of one core.
 ### test platform info
 
     OS: Debian GNU/Linux 13 (trixie) x86_64
-    Kernel: 6.12.43+deb13-amd64
-    CPU: Intel i7-8700 (12) @ 4.600GHz
+    Kernel: 6.12.118+deb13-amd64
+    CPU: Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz (6 cores / 12 threads)
     Memory: 32GiB
 
 ### software versions
 
-    Rust 1.92.0 (344c4567c 2025-10-21)
-    go version go1.25.5 linux/amd64
-    Python 3.13.3
-    Nodejs v22.21.1
-    Bun 1.3.5
-    openjdk version "25.0.1" 2025-10-21 LTS
-    OpenJDK Runtime Environment Temurin-25.0.1+8 (build 25.0.1+8-LTS)
-    OpenJDK 64-Bit Server VM Temurin-25.0.1+8 (build 25.0.1+8-LTS, mixed mode, sharing)
+    Rust 1.100.1 (20ddd0171 2026-11-25)
+    go version go1.27.5 linux/amd64
+    Python 3.14.11
+    Nodejs v26.15.1
+    Bun 1.5.0
+    openjdk version "25.0.5.1" 2026-11-17 LTS (eclipse-temurin:25-jre, spring-boot and quarkus)
+    wrk 4.1.0
+
+### results
+
+Server container limited to cpuset 0-3, wrk to cpuset 4,5, 4 workers, 2g memory cap;
+wrk runs 8 threads with 200 connections for 30s. Values are medians sampled every 500ms
+from the container cgroup v2. CPU is the percent of one core (4-core server cpuset caps
+it near 400%).
+
+| Framework | QPS | Memory (MiB) | CPU (%) |
+| --- | ---: | ---: | ---: |
+| gin | 123937.14 | 21.9 | 386.4 |
+| echo | 125054.31 | 16.2 | 387.2 |
+| fiber | 170758.61 | 18.9 | 331.8 |
+| std | 127173.02 | 19.9 | 386.0 |
+| actix-web | 184902.4 | 5.9 | 308.6 |
+| axum | 184290.25 | 5.9 | 347.0 |
+| spring-boot | 83522.56 | 326.7 | 356.7 |
+| spring-boot-virtualthreads | 91213.24 | 278.1 | 369.9 |
+| quarkus | 162092.61 | 284.1 | 392.7 |
+| express | 76045.85 | 260.7 | 399.8 |
+| fastify | 128762.13 | 230.9 | 399.8 |
+| fastapi | 27493.36 | 158.6 | 399.8 |
+| bun | 191773.06 | 11.9 | 240.9 |
 
 ![result](linux.png)
+![memory](linux-memory.png)
+![cpu](linux-cpu.png)
 
 ## Automated Benchmarking
 
