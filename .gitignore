@@ -2,6 +2,8 @@ ben-gin/ben-gin
 ben-echo/ben-echo
 ben-fiber/ben-fiber
 ben-std/ben-std
+Cargo.lock
+uv.lock
 
 target
 
