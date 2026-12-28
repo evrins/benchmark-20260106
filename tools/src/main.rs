@@ -1,5 +1,5 @@
 use crate::entity::{BenResult, default_results};
-use charts_rs::{BarChart, Color, THEME_ANT, svg_to_png};
+use charts_rs::{BarChart, Color, THEME_ANT, measure_text_width_family, svg_to_png};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::fs;
@@ -165,6 +165,7 @@ fn create_bar_chart<T: AsRef<Path>>(
     bar_chart.width = 1000.0;
     bar_chart.series_list[0].colors = Some(colors);
     bar_chart.series_list[0].label_show = true;
+    fit_x_axis_labels(&mut bar_chart, &rs);
 
     let svg = bar_chart
         .svg()
@@ -174,6 +175,39 @@ fn create_bar_chart<T: AsRef<Path>>(
 
     let out = output.as_ref();
     fs::write(out, png).map_err(|e| format!("failed to write {}: {e}", out.display()))
+}
+
+/// Rotates the x-axis labels and reserves enough height for them so long
+/// framework names do not overlap each other.
+fn fit_x_axis_labels(bar_chart: &mut BarChart, rs: &[BenResult]) {
+    let max_label_width = rs
+        .iter()
+        .filter_map(|it| {
+            measure_text_width_family(
+                &bar_chart.font_family,
+                bar_chart.x_axis_font_size,
+                &it.framework,
+            )
+            .ok()
+        })
+        .map(|b| b.width())
+        .fold(0.0_f32, f32::max);
+
+    // 45 degrees, in radians.
+    let rotate = std::f32::consts::FRAC_PI_4;
+    bar_chart.x_axis_name_rotate = rotate;
+
+    // Rotated labels hang below the axis by up to width * sin(rotate) plus
+    // the text height and gap. Grow the axis area and chart height instead of
+    // squeezing the plot area.
+    let label_extent = max_label_width * rotate.sin()
+        + bar_chart.x_axis_font_size
+        + bar_chart.x_axis_name_gap
+        + 8.0;
+    if label_extent > bar_chart.x_axis_height {
+        bar_chart.height += label_extent - bar_chart.x_axis_height;
+        bar_chart.x_axis_height = label_extent;
+    }
 }
 
 fn create_default_ben_result(output: &str) -> Result<(), String> {
