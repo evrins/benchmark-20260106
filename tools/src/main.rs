@@ -166,6 +166,12 @@ fn create_bar_chart<T: AsRef<Path>>(
     bar_chart.series_list[0].colors = Some(colors);
     bar_chart.series_list[0].label_show = true;
     fit_x_axis_labels(&mut bar_chart, &rs);
+    // Leave room below the legend so value labels on the tallest bars do not
+    // collide with it.
+    bar_chart.legend_margin = Some(charts_rs::Box {
+        bottom: bar_chart.series_label_font_size + 10.0,
+        ..Default::default()
+    });
 
     let svg = bar_chart
         .svg()
