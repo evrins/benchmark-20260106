@@ -1,19 +1,13 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
-app = FastAPI()
+# Static payload, pre-encoded once so each request only sends bytes.
+BODY = b'{"message":"Hello from ben-fastapi!","status":"success"}'
+
+# No OpenTelemetry providers are configured here; turning the hooks off avoids
+# probing them on every request.
+app = FastAPI(telemetry={"tracing": False, "metrics": False, "logs": False})
+
 
 @app.get("/")
 async def root():
-    return {"message": "Hello from ben-fastapi!", "status": "success"}
-
-# For use with Gunicorn
-if __name__ == "__main__":
-    import os
-
-    import uvicorn
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", "8080")),
-        access_log=False,
-    )
+    return Response(content=BODY, media_type="application/json")
